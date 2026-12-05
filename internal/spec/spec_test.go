@@ -2,7 +2,11 @@ package spec
 
 import (
 	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -54,12 +58,33 @@ func TestEmbeddedSnapshot(t *testing.T) {
 	}
 }
 
-// The embedded file must be exactly what the generator writes for its own
-// content: compact JSON, gzipped deterministically.
-func TestEmbeddedIsDeterministic(t *testing.T) {
-	data, err := Decompress(EmbeddedBytes())
+// embeddedSHA256 is the SHA-256 of the decoded embedded spec (compact
+// JSON). Update it when the snapshot is regenerated (make generate).
+const embeddedSHA256 = "56e00218c4bdfb90dd0a61823b91c8d8f93fd11f0741b90a839d48ef50ae0890"
+
+// The embedded file must be reproducible: gzip with a zero header (no
+// mtime, name or comment) over compact JSON with a pinned content hash. The
+// compressed bytes themselves are not compared: compress/flate output may
+// change between Go releases, so the test stays toolchain-independent.
+func TestEmbeddedIsReproducible(t *testing.T) {
+	raw := EmbeddedBytes()
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("embedded openapi.json.gz is not gzip: %v", err)
+	}
+	if !zr.ModTime.IsZero() || zr.Name != "" || zr.Comment != "" || len(zr.Extra) != 0 {
+		t.Errorf("gzip header not zero: mtime %v name %q comment %q extra %d bytes; regenerate with make generate",
+			zr.ModTime, zr.Name, zr.Comment, len(zr.Extra))
+	}
+	data, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gzip body: %v", err)
+	}
+	if err := zr.Close(); err != nil {
+		t.Fatalf("gzip trailer: %v", err)
+	}
+	if !json.Valid(data) {
+		t.Fatal("embedded spec is not valid JSON")
 	}
 	norm, err := Normalize(data)
 	if err != nil {
@@ -68,16 +93,20 @@ func TestEmbeddedIsDeterministic(t *testing.T) {
 	if !bytes.Equal(norm, data) {
 		t.Error("embedded spec is not compact JSON; regenerate with make generate")
 	}
+	if sum := fmt.Sprintf("%x", sha256.Sum256(data)); sum != embeddedSHA256 {
+		t.Errorf("decoded spec sha256 %s, want %s (update embeddedSHA256 after make generate)", sum, embeddedSHA256)
+	}
+	// Compress round-trips and writes the same zero header.
 	gz, err := Compress(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(gz, EmbeddedBytes()) {
-		t.Error("embedded openapi.json.gz is not the deterministic encoding of its content; regenerate with make generate")
+	back, err := Decompress(gz)
+	if err != nil || !bytes.Equal(back, data) {
+		t.Errorf("Compress/Decompress round trip failed: %v", err)
 	}
-	gz2, _ := Compress(data)
-	if !bytes.Equal(gz, gz2) {
-		t.Error("Compress is not deterministic")
+	if zr2, err := gzip.NewReader(bytes.NewReader(gz)); err != nil || !zr2.ModTime.IsZero() || zr2.Name != "" || zr2.Comment != "" {
+		t.Errorf("Compress header not zero: %v", err)
 	}
 }
 
