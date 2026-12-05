@@ -1,0 +1,26 @@
+# Binary
+/xcli
+/bin/
+/release/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Claude Code (local session/settings — root CLAUDE.md is tracked)
+.claude/
+**/CLAUDE.md
+!/CLAUDE.md
+
+# AMQ squad coordination state
+.agent-mail/
+.amq-squad/
+
+# OS
+.DS_Store
+
+# Local credentials and state (never commit)
+credentials.json
+state.json
+*.part

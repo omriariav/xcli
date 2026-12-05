@@ -1,0 +1,47 @@
+version: "2"
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - misspell
+    - revive
+  settings:
+    errcheck:
+      exclude-functions:
+        - (*github.com/spf13/cobra.Command).MarkFlagRequired
+        - fmt.Fprintf
+        - fmt.Fprintln
+        # With returns its receiver for chaining; the result may be dropped.
+        - (*github.com/omriariav/xcli/internal/xerr.Error).With
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+      # Real top-level domains (passagens, immobilien, ...), not prose.
+      - path: internal/cmds/publish/tlds\.go
+        linters:
+          - misspell
+      - text: "QF1001:"
+        linters:
+          - staticcheck
+      - text: "QF1003:"
+        linters:
+          - staticcheck
+      - text: "QF1012:"
+        linters:
+          - staticcheck
+
+formatters:
+  enable:
+    - gofmt

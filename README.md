@@ -1,0 +1,301 @@
+# xcli
+
+A command-line client for the X API v2. Every operation in X's OpenAPI spec (276 operations, spec version 2.175) is a generated command, and a set of curated commands covers everyday use: reading posts, searching, engaging, publishing. It is built to be driven by AI agents: output is JSON, errors are one line of JSON on stderr, exit codes say what failed, and nothing that changes data is sent without `--yes`.
+
+## Install
+
+```bash
+go install github.com/omriariav/xcli/cmd/xcli@latest
+```
+
+The repository is private at the moment, so `go install` needs access to it: authenticate git for GitHub and set `GOPRIVATE=github.com/omriariav/*`.
+
+From a checkout (Go 1.26 or later):
+
+```bash
+make build      # ./bin/xcli
+make install    # into $GOPATH/bin, with version info
+```
+
+## Authentication
+
+X has three schemes. Each is set up, checked and removed on its own, and `xcli` picks one per operation.
+
+| Scheme | For | Set up with |
+|---|---|---|
+| OAuth 1.0a user context | acting as your account; covers most operations | `xcli auth setup` |
+| OAuth 2.0 user context (PKCE) | the same, with scopes; needed by the few operations that do not accept OAuth 1.0a (bookmarks, for example) | `xcli auth login` |
+| App-only bearer token | public reads, streams, compliance, webhooks admin | `xcli auth bearer` |
+
+Of the 276 operations, 175 accept OAuth 1.0a or OAuth 2.0 only, 38 accept all three, 12 accept OAuth 2.0 or a bearer token, 9 accept only OAuth 2.0, 41 accept only a bearer token, and 1 needs no auth. So the four OAuth 1.0a keys cover 213 operations, and a bearer token (which `xcli` derives from the consumer key and secret) covers the 41 bearer-only ones. Counts come from `xcli ops --scheme S --json`.
+
+With `--auth auto` (the default) `xcli` takes the first of oauth1, oauth2, bearer that the operation accepts and that is configured; OAuth 2.0 also needs the granted scopes to cover the operation's. If nothing fits, the error names the schemes the operation accepts, the ones configured, and the fixing command in its `fix` field. `--auth oauth1|oauth2|bearer|none` forces one.
+
+```bash
+xcli auth setup                          # four OAuth 1.0a keys, hidden prompts (native dialogs on macOS)
+xcli auth bearer                         # derive a bearer token from the stored consumer key and secret
+pbpaste | xcli auth bearer --token-stdin # or store one you copied from developer.x.com
+xcli auth status                         # which schemes are configured; no network, no secrets
+xcli auth scopes                         # OAuth 2.0 presets and scopes, marking what is granted
+xcli auth check createUsersBookmark      # can this operation run now? if not, the command that fixes it
+xcli auth logout --oauth2 --yes          # remove one scheme (--oauth1, --oauth2, --bearer, --all); needs --yes
+```
+
+### OAuth 2.0 is granted in small pieces
+
+`auth login` asks for the least it can. The callback URL `http://127.0.0.1:8739/callback` (or your `--port`) must be registered in your app's user authentication settings.
+
+| Flag | Effect |
+|---|---|
+| (none) | minimal grant: `tweet.read`, `users.read`, plus `offline.access` for a refresh token |
+| `--for NAME[,NAME]` | grant what a preset (see `auth scopes`) or an operationId needs |
+| `--add` | extend the current grant; without it a login replaces the grant |
+| `--readonly` | keep only the `*.read` scopes of the selection |
+| `--scopes a,b` | name scopes explicitly; `all` is every scope in the spec |
+| `--no-refresh`, `--no-browser`, `--port N` | no refresh token; print the URL instead of opening a browser; callback port |
+
+A worked example:
+
+```bash
+xcli auth check createUsersBookmark                           # not usable: accepts only oauth2
+xcli auth login --for bookmarks --client-id CLIENT_ID         # grant bookmarks
+xcli auth login --add --for dm                                # later: add direct messages to the grant
+xcli auth check createUsersBookmark --json
+```
+
+An expired OAuth 2.0 access token (or one rejected with a 401) is refreshed once from the stored refresh token, if there is one.
+
+### Where credentials live
+
+Environment variables win, then the stored credentials. The store is the OS keychain (service `x-api`); when no keychain is usable it is the 0600 file `$XCLI_HOME/credentials.json`. Secrets never appear in output, `--dry-run` previews, `--verbose` logs or argv.
+
+| Variable | Meaning |
+|---|---|
+| `X_API_KEY`, `X_API_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_TOKEN_SECRET` | OAuth 1.0a keys (used only when all four are set) |
+| `X_BEARER_TOKEN` | app-only bearer token |
+| `X_OAUTH2_CLIENT_ID`, `X_OAUTH2_CLIENT_SECRET` | OAuth 2.0 app credentials (the secret is only for confidential clients) |
+| `XCLI_CRED_BACKEND` | `auto` (default), `keyring`, `file` or `env` (no persistent store) |
+| `XCLI_HOME` | state directory, default `~/.config/xcli` (state, credentials file, downloaded spec) |
+| `XCLI_KEYCHAIN_TIMEOUT` | seconds to wait for one macOS keychain read, default 30; `0` waits without limit |
+| `XCLI_SPEC` | path to an OpenAPI `.json` or `.json.gz` to use instead of the embedded spec |
+| `XCLI_BASE_URL` | API base URL, default `https://api.x.com`; must be https unless it is loopback |
+
+### macOS first run
+
+Credentials stored by another tool (for example an earlier plugin that used the same `x-api` keychain service) make macOS ask for approval once per item. Run this once in a terminal and choose "Always Allow" on each prompt:
+
+```bash
+XCLI_KEYCHAIN_TIMEOUT=0 xcli auth status
+```
+
+An unattended run (an agent, a script) that meets an unapproved item does not hang: it fails within the timeout with an auth error (exit 4) that explains the fix. To bypass the keychain, export the `X_*` variables or set `XCLI_CRED_BACKEND=file`.
+
+## Safety
+
+`xcli` is meant to be driven by agents, so it cannot change anything by accident. Any request that is not a GET is sent only with `--yes`. Without it the request is previewed (method, URL, query, body, the auth scheme it would use) and the exit code is 3. `--dry-run` previews any request, GET or not, with no network I/O and exit 0. There is no prompt and no environment variable that turns the guard off; it applies to generated commands, curated commands and `api` alike. Writes are never retried automatically.
+
+```bash
+xcli like https://x.com/jack/status/20             # preview, exit 3
+xcli like https://x.com/jack/status/20 --dry-run   # preview, exit 0
+xcli like https://x.com/jack/status/20 --yes       # sent
+```
+
+## Finding and calling any endpoint
+
+```bash
+xcli ops --search bookmark                 # group, command, method, path, schemes, summary
+xcli ops --group users --read-only
+xcli ops --scheme bearer --json
+xcli describe getUsersBookmarks            # parameters, body schema, auth, scopes, pagination, example
+xcli describe get-users-bookmarks --json
+```
+
+An operation can be called by operationId (camelCase or kebab-case) or through its generated group:
+
+```bash
+xcli call getUsersByUsername --username xdevelopers
+xcli users get-users-by-username --username xdevelopers
+xcli posts get-posts-by-id --id 20 --post-fields created_at,public_metrics
+```
+
+- **Parameters** are flags (`--max-results`, `--post-fields`; array values are comma-separated). The field flag is `--post-fields` everywhere except the ten firehose, sample and filtered stream operations (`xcli stream ...`), which still call it `--tweet-fields`; `-p post.fields=...` or `-p tweet.fields=...` always works, since the API accepts both spellings. `-p name=value` sets any parameter by its spec name, and an undeclared name is sent as a query parameter. Path parameters for a user id accept `me` and `@handle`.
+- **Bodies**: `--body '{"text":"hi"}'`, `--body @file.json`, `--body -` for stdin; `--set dotted.path=value` (repeatable, value parsed as JSON when it parses) is applied on top. Multipart operations take `--form name=value` and `--file name=@path`.
+- **Pagination**: one page by default. `--all` follows `meta.next_token` for up to `--max-pages` pages (default 10); `--limit N` stops after N items and sizes `max_results`. The result is one merged payload: `data` concatenated, `includes` de-duplicated, `meta` with `result_count` and `pages`.
+- **Streaming** operations print one JSON line per event; `--max-events N` and `--duration SECONDS` stop them. They reconnect with backoff.
+- **Binary** responses need `--output FILE` (`-` for stdout).
+- **Values outside the spec** (an enum value, a number outside its range, an undeclared `-p` name) produce a warning on stderr and are still sent, because the spec's enums are known to be incomplete (the API accepts `author_id` as a post field, which the spec does not list). `--strict` makes them usage errors.
+
+```bash
+xcli users get-users-bookmarks --id me --limit 30 --post-fields created_at,public_metrics --dry-run
+xcli stream stream-posts-sample --max-events 5 --dry-run
+xcli call createPosts --body '{"text":"hello"}' --dry-run
+```
+
+`xcli api` is the escape hatch for a path the spec does not describe. A method and path that match a known operation use its auth schemes; any other path may use every scheme.
+
+```bash
+xcli api GET /2/users/me -q user.fields=created_at --dry-run
+xcli api POST /2/tweets --set text="hello" --dry-run
+```
+
+## Curated commands
+
+Read commands print markdown by default and the raw payload with `--json`. Write commands print one compact JSON object. References: a post is an x.com or twitter.com status URL or a numeric id; a user is `me`, `@handle`, `handle` or a numeric id.
+
+| Command | What it does |
+|---|---|
+| `read <post>` | A post (or article) as markdown; `--thread` adds the author's own posts in the conversation (last 7 days) |
+| `search <query>` | Recent posts, or the full archive with `--archive`; `--since`, `--until`, `--sort` |
+| `timeline` | Your home timeline, or a user's posts with `--user` |
+| `mentions` | Posts that mention you |
+| `user <ref>` | Profile card |
+| `whoami` | The authenticated user; refreshes the cached identity |
+| `likes` | Posts a user liked (default: you) |
+| `bookmarks` | Your bookmarks; `--new` shows only what is new since the last `--new` run, `--folder` lists a folder |
+| `like`, `unlike` | Like or unlike a post |
+| `repost`, `unrepost` | Repost or undo |
+| `bookmark`, `unbookmark` | Bookmark or remove (OAuth 2.0 only) |
+| `follow`, `unfollow` | Follow or unfollow a user |
+| `mute`, `unmute` | Mute or unmute a user |
+| `block`, `unblock` | Block or unblock a user (blocking also removes any follow) |
+| `hide-reply`, `unhide-reply` | Hide or unhide a reply to one of your posts |
+| `dm send <user> [TEXT]` | Send a direct message (`--from-file`, `--media-id`) |
+| `dm list` | Recent direct messages, or one conversation with `--with` |
+| `post [TEXT]` | Publish a post; `--reply-to`, `--quote`, `--media PATH` (with `--alt`), `--media-id`, `--reply-settings`, `--community`; `--thread` splits long text into numbered parts, `--long` posts one long post (X Premium) |
+| `thread --from-file PATH` | Publish a thread whose parts you wrote, separated by lines of `---`; `--reply-to` |
+| `count [TEXT]` | Weighted length of a post as X counts it, with no network I/O |
+| `delete <post>` | Delete one of your posts |
+| `upload <PATH>` | Chunked media upload; prints `media_id` to use with `post --media-id`; `--alt`, `--category` |
+
+```bash
+xcli read https://x.com/jack/status/20
+xcli search "from:jack -is:retweet" --limit 10
+xcli timeline --user @jack --exclude replies,retweets
+xcli bookmarks --new --peek
+xcli dm send @jack "hello" --dry-run
+```
+
+### Publishing
+
+`--from-file` posts a file byte for byte (a trailing newline is dropped), which avoids shell quoting problems. A file for `thread` looks like this, and each part is posted exactly as written:
+
+```
+First part of the thread.
+---
+Second part.
+---
+Third part.
+```
+
+```bash
+xcli count "hello world"
+xcli post "hello world" --dry-run
+xcli post --from-file draft.txt --thread --dry-run
+xcli thread --from-file thread.txt --reply-to https://x.com/jack/status/20 --dry-run
+xcli upload photo.png --alt "a photo" --dry-run
+xcli post "with a photo" --media photo.png --alt "a photo" --dry-run
+xcli delete https://x.com/jack/status/20 --dry-run
+```
+
+A thread, or a post with `--media`, is several requests. Without `--yes`, `xcli` sends none of them: it prints a `requests` array with one preview per step (`upload 1/1: initialize`, `part 2/2`, ...) and exits 3. `--dry-run` prints the same and exits 0. One `--yes` covers all the steps. Every length, file and flag is checked before the first request, and if a thread fails midway the error lists the parts already published so they can be deleted or continued.
+
+## Output and exit codes
+
+Results go to stdout. Errors go to stderr as one line of JSON, and the exit code says what failed.
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | other error |
+| 2 | usage error (bad flag, missing parameter, `--strict` violation) |
+| 3 | confirmation required: not a GET and no `--yes` |
+| 4 | auth: no credential fits the operation, or it was rejected |
+| 5 | API error (the HTTP status and X's `title` and `detail` are in the JSON) |
+| 6 | rate limit (the reset time is in the JSON; `--wait` waits up to 15 minutes and retries once) |
+| 7 | network |
+
+An error, captured from the binary with no credentials configured:
+
+```json
+{"error":"no configured credentials fit this operation: it accepts oauth1 (OAuth 1.0a user context), oauth2 (OAuth 2.0 user context); configured: none. Fix: run `xcli auth setup`; alternatively `xcli auth login --client-id <CLIENT_ID>` (oauth2)","kind":"auth","method":"GET","path":"/2/users/me","accepted_schemes":["oauth1","oauth2"],"configured_schemes":[],"fix":"xcli auth setup"}
+```
+
+`--verbose` logs requests to stderr (no secrets).
+
+## Cost
+
+X bills reads per resource: about $0.005 per post and $0.010 per user read at the time of writing. Check X's current pricing. Curated commands therefore default to small limits (`--limit` 10 or 20), never fetch more pages than the limit needs, and request only the fields they render. Generated commands fetch one page unless you pass `--all` or `--limit`.
+
+## Keeping the spec current
+
+The spec is embedded in the binary. X updates it often.
+
+```bash
+xcli spec version      # active spec, its source, and the embedded version
+xcli spec update       # download X's current spec into $XCLI_HOME/spec/ and use it
+xcli spec diff         # operations added, removed or changed against the embedded snapshot
+xcli spec diff FILE    # the same for a spec file
+```
+
+`spec update` makes the new operations available at once without a rebuild. To change the embedded copy, regenerate it and commit the result:
+
+```bash
+make generate SPEC=$HOME/.config/xcli/spec/openapi.json.gz
+```
+
+This runs `internal/spec/gen`, which writes `internal/spec/openapi.json.gz` deterministically. The spec source order is `XCLI_SPEC`, then `$XCLI_HOME/spec/`, then the embedded copy.
+
+## Known limits
+
+Every operation is callable, but some need more than one call or infrastructure that `xcli` does not provide:
+
+- Encrypted chat (`xcli chat ...`) needs client-side cryptography: keys, encryption and decryption of messages are yours to do. Chat media upload is a chunked flow (`initialize`, `append`, `finalize`) with no wrapper.
+- Webhooks and account-activity subscriptions need a public server that answers X's CRC challenge. `xcli` can register them, not host them.
+- Compliance jobs are a multi-step flow (create the job, upload, poll, download) with no wrapper.
+- Media for posts is covered by `xcli upload` and `post --media`. Chat media upload is a chunked flow (`xcli chat chat-media-upload-initialize`, `-append`, `-finalize`) with no wrapper.
+- The character counter behind `count` and `post` is an approximation of X's. It does not normalise Unicode (NFC), so decomposed text (a letter plus a combining mark) counts higher than on X. Its emoji tables are written by hand: errors mostly count higher, but a joined emoji sequence newer than X's table can count lower. A scheme-less link under a very new top-level domain is counted literally rather than as 23. It is meant never to undercount, with the emoji case as the known exception.
+- `bookmarks --new` has no timestamps to go on: "new" means "not among the last 500 ids seen", kept in `$XCLI_HOME/state.json`. `bookmarks --folder` returns post ids only.
+- `read --thread` and `search` (without `--archive`) use recent search, which covers only the last 7 days.
+- The spec's enums are incomplete, so validation of field lists is a warning, not a block.
+- Only X hosts receive credentials; `xcli` refuses an absolute URL to any other host.
+
+## Development
+
+```bash
+make build        # ./bin/xcli
+make test         # go test ./...
+make test-race
+make vet
+make lint         # golangci-lint
+make fmt          # gofmt -s -w .
+make ci           # build, lint, test
+make release-build
+```
+
+Layout:
+
+```
+main.go, cmd/xcli/     entry points
+cmd/                   cobra commands: root, ops, describe, call, api, spec, generated groups, curated registration
+internal/xerr/         error type and exit codes
+internal/xapi/         request, response and scheme types
+internal/auth/         credential store, keychain, OAuth 1.0a and 2.0
+internal/client/       HTTP client: signing, auth selection, retries, streaming
+internal/authcmd/      the auth subcommands
+internal/spec/         embedded OpenAPI spec and operation registry (gen/ regenerates it)
+internal/app/          App: Send (the mutation guard), Call, Paginate, reference resolution, state
+internal/printer/      stdout and stderr output
+internal/apptest/      test helpers: fake requester, test App
+internal/cmds/<area>/  curated commands (read, engage, publish)
+internal/render/       markdown renderers
+```
+
+To add a curated command: create `internal/cmds/<area>` exporting `func Commands(a *app.App) []*cobra.Command`, and a file `cmd/curated_<area>.go` containing only `func init() { registerCurated(<area>.Commands) }`. A curated name must not equal a generated group name (`posts`, `users`, `chat`, ...) or a built-in (`ops`, `describe`, `call`, `api`, `auth`, `spec`, `version`, `help`, `completion`); `xcli` panics at startup and a test fails if it does. Reach the API only through `App.Call`, `App.Paginate` and `App.Send`, and test with `internal/apptest`. See [CLAUDE.md](CLAUDE.md).
+
+## Third-party material
+
+The character counter uses material from twitter-text (Apache-2.0): the top-level-domain list and conformance vectors are copied, and URL extraction is ported. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
