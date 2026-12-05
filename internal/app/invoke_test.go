@@ -279,7 +279,7 @@ func TestParamAssignments(t *testing.T) {
 func TestSpecMismatchWarnsAndSends(t *testing.T) {
 	env := apptest.NewApp(t, apptest.WithDryRun())
 	inv := &app.Invocation{Op: op(t, "getUsersBookmarks"), Values: map[string][]string{
-		"id": {"me"}, "post.fields": {"created_at,author_id"}, "max_results": {"500"}, "tweet.fields": {"author_id"},
+		"id": {"123"}, "post.fields": {"created_at,author_id"}, "max_results": {"500"}, "tweet.fields": {"author_id"},
 	}}
 	if err := env.App.Invoke(ctx, inv); !errors.Is(err, app.ErrDryRun) {
 		t.Fatalf("err = %v", err)
@@ -306,6 +306,7 @@ func TestSpecMismatchWarnsAndSends(t *testing.T) {
 	live.Fake.PushJSON(200, `{"data":{"id":"42","username":"me"}}`)
 	live.Fake.PushJSON(200, `{"data":[]}`)
 	inv.Strict = false
+	inv.Values["id"] = []string{"me"}
 	if err := live.App.Invoke(ctx, inv); err != nil {
 		t.Fatal(err)
 	}

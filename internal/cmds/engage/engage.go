@@ -9,8 +9,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"regexp"
-	"strings"
 
 	"github.com/omriariav/xcli/internal/app"
 	"github.com/omriariav/xcli/internal/xerr"
@@ -102,24 +100,12 @@ func exactArgs(n int, use string) cobra.PositionalArgs {
 	}
 }
 
-var handleRe = regexp.MustCompile(`^@?[A-Za-z0-9_]{1,15}$`)
-
 // resolveUser turns a user reference into what goes on the wire. When the
-// guard or a dry run will stop the request anyway, nothing is looked up
-// (the reference stays as typed, as the core does for path parameters), but
-// its syntax is still checked.
+// guard or a dry run will stop the request anyway, nothing is looked up: the
+// core shows an id it has not cached as a "{id of @handle}" placeholder with
+// a warning (App.UserIDFor), as it does for path parameters.
 func resolveUser(ctx context.Context, a *app.App, method, ref string) (string, error) {
-	ref = strings.TrimSpace(ref)
-	if a.Blocked(method) {
-		if ref != "" && !strings.EqualFold(ref, "me") && !handleRe.MatchString(ref) {
-			return "", xerr.Usagef("not a user reference: %q (use me, @handle or a numeric id)", ref)
-		}
-		if ref == "" {
-			return "", xerr.Usagef("empty user reference")
-		}
-		return ref, nil
-	}
-	return a.UserID(ctx, ref)
+	return a.UserIDFor(ctx, method, ref)
 }
 
 func run(ctx context.Context, a *app.App, act action, ref string) error {

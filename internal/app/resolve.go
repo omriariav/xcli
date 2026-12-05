@@ -105,16 +105,17 @@ func (a *App) meKey() string {
 }
 
 // UserID resolves "me", "@handle", "handle" or a numeric id to a numeric
-// user id. Handles are cached for HandleTTL. In a dry run nothing is
-// looked up: the reference is returned as typed.
+// user id. Handles are cached for HandleTTL. In a dry run nothing is looked
+// up: see localUserID.
 func (a *App) UserID(ctx context.Context, ref string) (string, error) {
+	if a.Opts.DryRun {
+		return a.localUserID(ref)
+	}
 	ref = strings.TrimSpace(ref)
 	switch {
 	case ref == "":
 		return "", xerr.Usagef("empty user reference")
 	case numericRe.MatchString(ref):
-		return ref, nil
-	case a.Opts.DryRun:
 		return ref, nil
 	case strings.EqualFold(ref, "me"):
 		id, _, err := a.Me(ctx)
@@ -145,6 +146,61 @@ func (a *App) UserID(ctx context.Context, ref string) (string, error) {
 	_ = a.State().Set(handleKey(handle), cachedUser{ID: id, Username: handle, At: a.now().Unix()})
 	return id, nil
 }
+
+// UserIDFor resolves a user reference for a request with this method: with
+// UserID when the request will really be sent, else (a dry run, or a write
+// the guard refuses) without any request, as localUserID. Commands that put
+// a user id in a body use it so their previews match the core's paths.
+func (a *App) UserIDFor(ctx context.Context, method, ref string) (string, error) {
+	if a.Blocked(method) {
+		return a.localUserID(ref)
+	}
+	return a.UserID(ctx, ref)
+}
+
+// localUserID resolves a user reference without any request, for a request
+// that will not be sent (a dry run, or a write the guard refuses): a numeric
+// id, a cached "me" and a cached handle resolve; anything else becomes a
+// UserPlaceholder plus a warning saying how the real run looks it up. A
+// placeholder passed back in is returned unchanged.
+func (a *App) localUserID(ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	switch {
+	case ref == "":
+		return "", xerr.Usagef("empty user reference")
+	case numericRe.MatchString(ref), IsUserPlaceholder(ref):
+		return ref, nil
+	case strings.EqualFold(ref, "me"):
+		var cu cachedUser
+		if a.State().Get(a.meKey(), &cu) && cu.ID != "" && a.fresh(cu.At) {
+			return cu.ID, nil
+		}
+		ph := UserPlaceholder("me")
+		a.Warn("%s is not a real id: the authenticated user's id is looked up with GET /2/users/me (getUsersMe) only when the command really sends", ph)
+		return ph, nil
+	}
+	m := handleRe.FindStringSubmatch(ref)
+	if m == nil {
+		return "", xerr.Usagef("not a user reference: %q (use me, @handle or a numeric id)", ref)
+	}
+	var cu cachedUser
+	if a.State().Get(handleKey(m[1]), &cu) && cu.ID != "" && a.fresh(cu.At) {
+		return cu.ID, nil
+	}
+	ph := UserPlaceholder("@" + m[1])
+	a.Warn("%s is not a real id: @%s is looked up with GET /2/users/by/username/%s (getUsersByUsername) only when the command really sends", ph, m[1], m[1])
+	return ph, nil
+}
+
+var placeholderRe = regexp.MustCompile(`^\{id of (?:me|@[A-Za-z0-9_]{1,15})\}$`)
+
+// UserPlaceholder is what a preview shows in place of a user id it did not
+// look up: "{id of @handle}" or "{id of me}". It cannot be mistaken for an
+// id and is never sent.
+func UserPlaceholder(ref string) string { return "{id of " + ref + "}" }
+
+// IsUserPlaceholder reports whether s is a UserPlaceholder value.
+func IsUserPlaceholder(s string) bool { return placeholderRe.MatchString(s) }
 
 func handleKey(h string) string { return "handle:" + strings.ToLower(strings.TrimPrefix(h, "@")) }
 

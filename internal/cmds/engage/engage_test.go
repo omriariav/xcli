@@ -158,13 +158,14 @@ func TestNoYesSendsNothing(t *testing.T) {
 	})
 }
 
-func TestNoYesPreviewKeepsReferenceUnresolved(t *testing.T) {
+func TestNoYesPreviewMarksUnresolvedReferences(t *testing.T) {
 	env := apptest.NewApp(t)
 	err := execute(env, "follow", "@bob")
 	e, _ := xerr.As(err)
 	p, _ := json.Marshal(e.Details["request"])
-	if !strings.Contains(string(p), `"target_user_id":"@bob"`) || !strings.Contains(string(p), "/2/users/me/following") {
-		t.Fatalf("preview should show the references as typed: %s", p)
+	if env.Fake.Calls() != 0 || !strings.Contains(string(p), `"target_user_id":"{id of @bob}"`) ||
+		!strings.Contains(string(p), "/2/users/{id of me}/following") || strings.Count(string(p), "is not a real id") != 2 {
+		t.Fatalf("preview should mark the unresolved references: %s", p)
 	}
 }
 

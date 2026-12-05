@@ -325,7 +325,7 @@ func TestUsageErrorsAreOneLineJSON(t *testing.T) {
 // but the API accepts it, and legacy tweet.fields still works via -p.
 func TestSpecMismatchesWarn(t *testing.T) {
 	e := newEnv(t)
-	r := e.run("", "users", "get-users-bookmarks", "--id", "me", "--post-fields", "created_at,author_id", "-p", "tweet.fields=author_id", "--max-results", "500", "--dry-run")
+	r := e.run("", "users", "get-users-bookmarks", "--id", "123", "--post-fields", "created_at,author_id", "-p", "tweet.fields=author_id", "--max-results", "500", "--dry-run")
 	if r.code != 0 {
 		t.Fatalf("exit %d %s", r.code, r.errOut)
 	}

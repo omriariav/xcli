@@ -86,14 +86,124 @@ func TestDryRunDoesNoIO(t *testing.T) {
 	}
 }
 
-func TestDryRunKeepsMeUnresolved(t *testing.T) {
-	env := apptest.NewApp(t, apptest.WithDryRun())
-	_, err := env.App.Call(ctx, "getUsersBookmarks", app.CallInput{PathParams: map[string]string{"id": "me"}})
-	if !errors.Is(err, app.ErrDryRun) || env.Fake.Calls() != 0 {
-		t.Fatalf("err=%v calls=%d", err, env.Fake.Calls())
+// A dry run looks nothing up. A numeric id and a cached identity resolve
+// locally; "me" and a @handle that are not cached show as a placeholder that
+// cannot pass for an id, with a warning saying how the real run resolves it.
+func TestDryRunUserReferences(t *testing.T) {
+	cases := []struct {
+		name, ref, cache, path, warn string
+	}{
+		{"numeric", "2244", "", "/2/users/2244/bookmarks", ""},
+		{"uncached me", "me", "", "/2/users/{id of me}/bookmarks", "GET /2/users/me (getUsersMe)"},
+		{"cached me", "me", "me", "/2/users/777/bookmarks", ""},
+		{"handle", "@Bob_1", "", "/2/users/{id of @Bob_1}/bookmarks", "@Bob_1 is looked up with GET /2/users/by/username/Bob_1 (getUsersByUsername)"},
+		{"bare handle", "bob", "", "/2/users/{id of @bob}/bookmarks", "getUsersByUsername"},
+		{"cached handle", "@bob", "handle:bob", "/2/users/888/bookmarks", ""},
 	}
-	if p := env.JSON(t); p["path"] != "/2/users/me/bookmarks" {
-		t.Errorf("path = %v", p["path"])
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			env := apptest.NewApp(t, apptest.WithDryRun())
+			switch c.cache {
+			case "me":
+				// Cache the identity the way a real run does, then dry-run.
+				env.App.Opts.DryRun = false
+				env.Fake.PushJSON(200, `{"data":{"id":"777","username":"alice"}}`)
+				if _, _, err := env.App.Me(ctx); err != nil {
+					t.Fatal(err)
+				}
+				env.App.Opts.DryRun = true
+			case "handle:bob":
+				env.App.Opts.DryRun = false
+				env.Fake.PushJSON(200, `{"data":{"id":"888","username":"bob"}}`)
+				if _, err := env.App.UserID(ctx, "@bob"); err != nil {
+					t.Fatal(err)
+				}
+				env.App.Opts.DryRun = true
+			}
+			calls := env.Fake.Calls()
+			_, err := env.App.Call(ctx, "getUsersBookmarks", app.CallInput{PathParams: map[string]string{"id": c.ref}})
+			if !errors.Is(err, app.ErrDryRun) || env.Fake.Calls() != calls {
+				t.Fatalf("err=%v calls=%d", err, env.Fake.Calls()-calls)
+			}
+			p := env.JSON(t)
+			if p["path"] != c.path || p["url"] != "https://api.x.com"+c.path {
+				t.Errorf("path %v url %v, want %s", p["path"], p["url"], c.path)
+			}
+			warns, _ := p["warnings"].([]any)
+			if c.warn == "" {
+				if len(warns) != 0 {
+					t.Errorf("warnings %v, want none", warns)
+				}
+				return
+			}
+			if len(warns) != 1 || !strings.Contains(warns[0].(string), c.warn) || !strings.Contains(warns[0].(string), "is not a real id") {
+				t.Errorf("warnings %v, want one containing %q", warns, c.warn)
+			}
+			if !strings.Contains(env.ErrOut.String(), "xcli: warning: {id of ") {
+				t.Errorf("stderr %q", env.ErrOut.String())
+			}
+		})
+	}
+}
+
+// UserID in a dry run: placeholders, never a lookup; a bad reference is
+// still a usage error; a placeholder passed back in is kept.
+func TestDryRunUserID(t *testing.T) {
+	env := apptest.NewApp(t, apptest.WithDryRun())
+	for ref, want := range map[string]string{"42": "42", "me": "{id of me}", "@x": "{id of @x}", "{id of @x}": "{id of @x}"} {
+		if got, err := env.App.UserID(ctx, ref); err != nil || got != want {
+			t.Errorf("UserID(%q) = %q, %v; want %q", ref, got, err, want)
+		}
+	}
+	if _, err := env.App.UserID(ctx, "not a user!"); xerr.ExitCode(err) != 2 {
+		t.Errorf("bad reference: %v", err)
+	}
+	if env.Fake.Calls() != 0 {
+		t.Errorf("%d lookups in a dry run", env.Fake.Calls())
+	}
+	// A real run never accepts a placeholder as a reference.
+	env.App.Opts.DryRun = false
+	if _, err := env.App.UserID(ctx, "{id of @x}"); xerr.ExitCode(err) != 2 || env.Fake.Calls() != 0 {
+		t.Errorf("placeholder outside a dry run: %v", err)
+	}
+}
+
+// A write the guard refuses (no --yes, no --dry-run) sends nothing, not even
+// a lookup: a cached id shows as the real id, anything else as a placeholder.
+func TestConfirmationPreviewUserReferences(t *testing.T) {
+	env := apptest.NewApp(t)
+	env.Fake.PushJSON(200, `{"data":{"id":"777","username":"alice"}}`)
+	if _, _, err := env.App.Me(ctx); err != nil {
+		t.Fatal(err)
+	}
+	calls := env.Fake.Calls()
+	_, err := env.App.Call(ctx, "followUser", app.CallInput{PathParams: map[string]string{"id": "me"}, JSONBody: map[string]any{"target_user_id": "1"}})
+	e, ok := xerr.As(err)
+	if !ok || e.Kind != xerr.KindConfirmation || env.Fake.Calls() != calls {
+		t.Fatalf("err=%v calls=%d", err, env.Fake.Calls()-calls)
+	}
+	if p := e.Details["request"].(app.Preview); p.Path != "/2/users/777/following" || len(p.Warnings) != 0 {
+		t.Errorf("cached me: path %s warnings %v", p.Path, p.Warnings)
+	}
+
+	env = apptest.NewApp(t)
+	_, err = env.App.Call(ctx, "followUser", app.CallInput{PathParams: map[string]string{"id": "@bob"}, JSONBody: map[string]any{"target_user_id": "1"}})
+	e, _ = xerr.As(err)
+	if p := e.Details["request"].(app.Preview); env.Fake.Calls() != 0 || p.Path != "/2/users/{id of @bob}/following" || len(p.Warnings) != 1 {
+		t.Errorf("handle: calls %d path %s warnings %v", env.Fake.Calls(), p.Path, p.Warnings)
+	}
+}
+
+// With --yes the reference is resolved for real before the write.
+func TestRealSendResolvesHandle(t *testing.T) {
+	env := apptest.NewApp(t, apptest.WithYes())
+	env.Fake.PushJSON(200, `{"data":{"id":"888","username":"bob"}}`)
+	env.Fake.PushJSON(200, `{"data":{"following":true}}`)
+	if _, err := env.App.Call(ctx, "followUser", app.CallInput{PathParams: map[string]string{"id": "@bob"}, JSONBody: map[string]any{"target_user_id": "1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := env.Fake.Last().Path; got != "/2/users/888/following" {
+		t.Errorf("path %s", got)
 	}
 }
 

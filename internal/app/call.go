@@ -61,9 +61,11 @@ func BuildPath(op *spec.Operation, values map[string]string) (string, error) {
 }
 
 // Request builds the request for an operation. Path parameters whose
-// schema is UserId accept "me" and "@handle"; they are resolved to numeric
-// ids only for a request that will really be sent (in a dry run, or before
-// the guard refuses a write, they stay as typed).
+// schema is UserId accept "me" and "@handle". For a request that will really
+// be sent they are resolved to numeric ids (App.UserID). For one that will
+// not (a dry run, or a write the guard refuses) nothing is looked up: cached
+// ids are used, anything else shows as a UserPlaceholder (left unescaped in
+// the previewed path) with a warning.
 func (a *App) Request(ctx context.Context, operationID string, in CallInput) (*spec.Operation, *xapi.Request, error) {
 	reg, err := a.Registry()
 	if err != nil {
@@ -77,23 +79,29 @@ func (a *App) Request(ctx context.Context, operationID string, in CallInput) (*s
 	for k, v := range in.PathParams {
 		pp[k] = v
 	}
-	if !a.Blocked(op.Method) {
-		for _, p := range op.Params {
-			if p.In != "path" || p.SchemaRef != "UserId" {
-				continue
+	blocked := a.Blocked(op.Method)
+	for _, p := range op.Params {
+		if p.In != "path" || p.SchemaRef != "UserId" {
+			continue
+		}
+		if v, ok := pp[p.Name]; ok {
+			id, err := a.UserIDFor(ctx, op.Method, v)
+			if err != nil {
+				return nil, nil, err
 			}
-			if v, ok := pp[p.Name]; ok {
-				id, err := a.UserID(ctx, v)
-				if err != nil {
-					return nil, nil, err
-				}
-				pp[p.Name] = id
-			}
+			pp[p.Name] = id
 		}
 	}
 	path, err := BuildPath(op, pp)
 	if err != nil {
 		return nil, nil, err
+	}
+	if blocked {
+		for _, v := range pp {
+			if IsUserPlaceholder(v) {
+				path = strings.ReplaceAll(path, url.PathEscape(v), v)
+			}
+		}
 	}
 	req := &xapi.Request{Method: op.Method, Path: path, JSONBody: in.JSONBody}
 	if len(in.Query) > 0 {
