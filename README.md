@@ -1,6 +1,9 @@
 # xcli
 
-A command-line client for the X API v2. Every operation in X's OpenAPI spec (276 operations, spec version 2.175) is a generated command, and a set of curated commands covers everyday use: reading posts, searching, engaging, publishing. It is built to be driven by AI agents: output is JSON, errors are one line of JSON on stderr, exit codes say what failed, and nothing that changes data is sent without `--yes`.
+An unofficial command-line client for the X API v2. Every operation in X's published OpenAPI document (276 operations, spec version 2.175) is a generated command, and a set of curated commands covers everyday use: reading posts, searching, engaging, publishing. It is built to be driven by AI agents: output is JSON, errors are one line of JSON on stderr, exit codes say what failed, and nothing that changes data is sent without `--yes`.
+
+> [!IMPORTANT]
+> **xcli is an unofficial, independent, community tool. It is not affiliated with, endorsed by, sponsored by or supported by X Corp.** "X" and "Twitter" are trademarks of X Corp. xcli calls X's public API with your own developer credentials. You are responsible for complying with X's [Developer Agreement and Policy](https://developer.x.com/en/developer-terms) and for any API charges on your own account.
 
 ## Install
 
@@ -82,11 +85,18 @@ Environment variables win, then the stored credentials. The store is the OS keyc
 
 ### macOS first run
 
-Credentials stored by another tool (for example an earlier plugin that used the same `x-api` keychain service) make macOS ask for approval once per item. Run this once in a terminal and choose "Always Allow" on each prompt:
+Credentials stored by another tool (for example an earlier plugin that used the same `x-api` keychain service) make macOS ask for approval once per item. To answer the prompts once, run this in a terminal:
 
 ```bash
 XCLI_KEYCHAIN_TIMEOUT=0 xcli auth status
 ```
+
+**What the approval grants.** On macOS `xcli` does not read the Keychain itself: it runs the built-in `/usr/bin/security` tool, so the prompt is for `security`, not for `xcli`. Items that `xcli auth setup` and `auth login` create are written through the same tool (`security add-generic-password`), so the same applies to them. Choosing "Always Allow" lets `security` return that item with no prompt from then on. That is what lets scripts and agents run `xcli` unattended, but any process running as your user can call the same tool and read the X keys too. The choices:
+
+- "Always Allow": unattended runs work; any process of yours can read the keys.
+- "Allow" each time: nothing is remembered; an unattended run fails with the keychain-approval auth error after `XCLI_KEYCHAIN_TIMEOUT` seconds.
+- `XCLI_CRED_BACKEND=env` with the `X_*` variables: no Keychain involved; the keys live in the process environment.
+- `XCLI_CRED_BACKEND=file`: a 0600 file under `XCLI_HOME`; it is plaintext on disk.
 
 An unattended run (an agent, a script) that meets an unapproved item does not hang: it fails within the timeout with an auth error (exit 4) that explains the fix. To bypass the keychain, export the `X_*` variables or set `XCLI_CRED_BACKEND=file`.
 
@@ -228,7 +238,7 @@ X bills reads per resource: about $0.005 per post and $0.010 per user read at th
 
 ## Keeping the spec current
 
-The spec is embedded in the binary. X updates it often.
+The binary embeds a copy of X's published OpenAPI document, which `xcli` uses to generate its commands. X updates it often.
 
 ```bash
 xcli spec version      # active spec, its source, and the embedded version
