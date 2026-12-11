@@ -11,13 +11,13 @@ An unofficial command-line client for the X API v2. Every operation in X's publi
 go install github.com/omriariav/xcli/cmd/xcli@latest
 ```
 
-The repository is private at the moment, so `go install` needs access to it: authenticate git for GitHub and set `GOPRIVATE=github.com/omriariav/*`.
+Pin a release with `@v0.1.0`. A `go install` build reports `commit: unknown` in `xcli version`; only `make build` and `make install` stamp the commit and build date.
 
 From a checkout (Go 1.26 or later):
 
 ```bash
 make build      # ./bin/xcli
-make install    # into $GOPATH/bin, with version info
+make install    # into $GOPATH/bin, with commit and build date
 ```
 
 ## Authentication
@@ -256,6 +256,8 @@ make generate SPEC=$HOME/.config/xcli/spec/openapi.json.gz
 This runs `internal/spec/gen`, which writes `internal/spec/openapi.json.gz` deterministically. The spec source order is `XCLI_SPEC`, then `$XCLI_HOME/spec/`, then the embedded copy.
 
 ## Known limits
+
+Verified against the live API on 2026-12-11: `post` (text); `post --media` with `--alt` (chunked upload initialize, append and finalize, alt text through the metadata endpoint, attach); `read` of that post, showing the photo and its alt text; `delete` (refused without `--yes` with exit 3, then deleted, after which `read` returns exit 5 / 404). Not yet verified live: the OAuth 2.0 browser login and scope behaviour, video and GIF upload (processing-status polling), threads, direct messages, and the engage commands (`like`, `follow`, and so on).
 
 Every operation is callable, but some need more than one call or infrastructure that `xcli` does not provide:
 
