@@ -157,8 +157,10 @@ func oneLine(s string) string {
 func newRoot(a *app.App, d deps) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "xcli",
-		Short: "Command-line client for the X API v2",
-		Long: `xcli is a command-line client for the X API v2.
+		Short: "Unofficial command-line client for the X API v2",
+		Long: `xcli is an unofficial command-line client for the X API v2.
+Built by Omri Ariav (https://github.com/omriariav/xcli).
+Not affiliated with, endorsed by or supported by X Corp.
 
 Every operation in X's OpenAPI spec is a command: "xcli <group> <command>"
 or "xcli call <operationId>". Find them with "xcli ops --search TEXT" and

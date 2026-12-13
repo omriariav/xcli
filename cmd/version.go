@@ -67,6 +67,7 @@ func newVersionCommand(a *app.App) *cobra.Command {
 			fmt.Fprintf(a.Out, "  built:   %s\n", BuildDate)
 			fmt.Fprintf(a.Out, "  go:      %s\n", runtime.Version())
 			fmt.Fprintf(a.Out, "  os/arch: %s/%s\n", runtime.GOOS, runtime.GOARCH)
+			fmt.Fprintln(a.Out, "  unofficial: by Omri Ariav, not affiliated with X Corp.")
 			return nil
 		},
 	}

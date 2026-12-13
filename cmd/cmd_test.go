@@ -792,3 +792,38 @@ func TestPaginationFlags(t *testing.T) {
 		t.Errorf("meta = %v stderr = %s", meta, r.errOut)
 	}
 }
+
+// The attribution and not-affiliated note is in the root help only, and
+// the version output keeps the first line scripts parse.
+func TestAttribution(t *testing.T) {
+	e := newEnv(t)
+	lines := []string{
+		"xcli is an unofficial command-line client for the X API v2.\nBuilt by Omri Ariav (https://github.com/omriariav/xcli).\nNot affiliated with, endorsed by or supported by X Corp.\n\nEvery operation",
+	}
+	for _, args := range [][]string{nil, {"--help"}, {"help"}} {
+		r := e.run("", args...)
+		if r.code != 0 || r.errOut != "" || !strings.HasPrefix(r.out, lines[0]) {
+			t.Errorf("xcli %v: code %d stderr %q\n%s", args, r.code, r.errOut, r.out)
+		}
+	}
+	for _, args := range [][]string{{"post", "--help"}, {"help", "post"}, {"users", "--help"}} {
+		r := e.run("", args...)
+		if r.code != 0 || strings.Contains(r.out, "Omri Ariav") || strings.Contains(r.out, "X Corp") {
+			t.Errorf("xcli %v shows the root note: %s", args, r.out)
+		}
+	}
+	r := e.run("", "version")
+	out := strings.Split(r.out, "\n")
+	if r.code != 0 || r.errOut != "" || out[0] != "xcli version "+Version || out[1] != "  commit:  "+Commit ||
+		!strings.Contains(r.out, "\n  unofficial: by Omri Ariav, not affiliated with X Corp.\n") {
+		t.Errorf("version: %q %q", r.out, r.errOut)
+	}
+	for _, args := range [][]string{{"--version"}, {"-v"}, {"version", "--json"}, {"whoami", "--dry-run"}} {
+		if r := e.run("", args...); strings.Contains(r.out+r.errOut, "Omri") {
+			t.Errorf("xcli %v shows the note: %s %s", args, r.out, r.errOut)
+		}
+	}
+	if r := e.run("", "--version"); r.out != "xcli "+versionString()+"\n" {
+		t.Errorf("--version = %q", r.out)
+	}
+}
