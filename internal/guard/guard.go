@@ -1,0 +1,1560 @@
+// Package guard decides, from a shell command line alone, whether running it
+// may make xcli send a request that needs approval or change local data. It
+// backs `xcli guard claude-code`, a Claude Code PreToolUse hook that turns
+// such a command into a question for the user even when their settings
+// pre-approve xcli.
+//
+// This is best-effort by nature: a shell is a programming language, and a
+// command line can build any command at run time. The guard is right on
+// ordinary command lines and errs towards asking when it cannot tell, but a
+// determined command line can still get past it: an alias, function or
+// variable defined in an earlier tool call; a script file, Makefile, npm
+// script, git alias or other program that runs xcli itself; a renamed or
+// linked copy of the binary; a name built entirely at run time ($CMD, or
+// $(printf ...)) on a line without the text "xcli".
+//
+// Rules, applied to each simple command of the line:
+//
+//  1. The line is lexed like a POSIX shell: quotes ('..', "..", $'..' with
+//     its escapes decoded), backslash escapes, comments, line continuations,
+//     the separators ; && || | |& & and newlines, redirections,
+//     here-documents (their bodies are data; an unquoted body's $(..) and
+//     `..` still run and are checked), and nested commands in $(..), `..`,
+//     <(..), >(..), ( .. ), { ..; } and the bodies of if/for/while/until/
+//     case. Leading VAR=value assignments are skipped.
+//  2. A simple command runs xcli when its command word, after quote
+//     decoding, has the base name xcli (any case), also after the wrappers
+//     command, builtin, exec, env, nohup, time, timeout, nice, stdbuf,
+//     noglob, sudo, busybox and toybox. A command word with an expansion or
+//     glob whose literal pieces (three characters or more) still fit "xcli"
+//     (x${z}cli, xcl$I, ${X}cli) may be xcli: ask when it passes --yes.
+//  3. An xcli command asks (naming the effect) when any argument, before or
+//     after "--" (pflag takes "--" as the value of a flag that wants one),
+//     is --yes or --yes=V with V not false as pflag parses booleans; when it
+//     has --output FILE (not -); and for auth setup, login, bearer and
+//     logout and spec update, which change local data without --yes. --help
+//     wins only when nothing could undo it. Never asked about: preview, and
+//     the ReadOnlyCommands (read, search, auth status, ...), whatever their
+//     arguments, as long as nothing before the command word is an expansion.
+//  4. Cannot be ruled out, ask: an xcli command with an argument from an
+//     unquoted or double-quoted expansion, a brace expansion, or a glob that
+//     could match a flag; an xcli command that gets more arguments at run
+//     time (xargs, find -exec, parallel); and, when the line mentions xcli,
+//     a command named by an expansion, a script read by a shell from stdin
+//     (a pipe or here-document), source and ., tmux, screen, at, an awk
+//     program that runs commands, interpreter one-liners or code on stdin
+//     (python, node, perl, ruby, php, osascript, ...), runners given text
+//     built at run time, and a line the lexer cannot parse. Runners given
+//     static text are classified like the line itself: sh -c 'TEXT', eval
+//     TEXT, env -S TEXT, su/runuser/script/flock -c TEXT, ssh HOST TEXT,
+//     watch TEXT, and the argv of xargs, find -exec, parallel, flock and
+//     watch -x. Any other command whose arguments contain an xcli write
+//     (caffeinate xcli post hi --yes) asks too.
+//  5. Everything else: no opinion. A line that does not mention xcli (any
+//     case, after decoding quotes and escapes) and has no command name that
+//     may be xcli never gets one.
+package guard
+
+import (
+	"errors"
+	"fmt"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// Decision is what Classify concluded: Ask with a one-sentence Reason, or
+// no opinion (the zero value).
+type Decision struct {
+	Ask    bool
+	Reason string
+}
+
+// GlobalValueFlags are xcli's global flags that take a separate value
+// (--auth oauth1). A cmd test keeps this equal to the root command's.
+var GlobalValueFlags = []string{"auth"}
+
+const maxDepth = 64
+
+var errSyntax = errors.New("guard: cannot parse")
+
+const reasonParse = "This command line mentions xcli and could not be parsed, so an xcli write cannot be ruled out; check it before approving."
+
+type kind int
+
+const (
+	kindWrite kind = iota + 1
+	kindUncertain
+)
+
+type finding struct {
+	kind   kind
+	reason string
+}
+
+type classifier struct {
+	findings []finding
+	depth    int
+	mentions bool // a decoded word contains "xcli", or a command name may spell it
+}
+
+func (c *classifier) add(f finding) {
+	if f.kind != 0 {
+		c.findings = append(c.findings, f)
+	}
+}
+
+// Classify decides whether the shell command line may run an xcli command
+// that sends with approval or changes local data. It never panics.
+func Classify(command string) (d Decision) {
+	defer func() {
+		if recover() != nil {
+			d = Decision{}
+			if mentionsXcli(command) {
+				d = Decision{Ask: true, Reason: reasonParse}
+			}
+		}
+	}()
+	c := &classifier{}
+	err := c.run(command)
+	if !c.mentions && !mentionsXcli(command) {
+		return Decision{}
+	}
+	for _, f := range c.findings {
+		if f.kind == kindWrite {
+			return Decision{Ask: true, Reason: f.reason}
+		}
+	}
+	if len(c.findings) > 0 {
+		return Decision{Ask: true, Reason: c.findings[0].reason}
+	}
+	if err != nil {
+		return Decision{Ask: true, Reason: reasonParse}
+	}
+	return Decision{}
+}
+
+// quoteChars are removed before looking for the text "xcli", so quoting
+// inside the name (x""cli, x'c'li, xc\li) does not hide it.
+var quoteChars = strings.NewReplacer(`"`, "", `'`, "", `\`, "", "$", "")
+
+func mentionsXcli(s string) bool {
+	return strings.Contains(strings.ToLower(quoteChars.Replace(s)), "xcli")
+}
+
+// run classifies a command line (also a nested one: a -c string, a remote
+// ssh command) with the same classifier.
+func (c *classifier) run(src string) error {
+	c.depth++
+	defer func() { c.depth-- }()
+	if c.depth > maxDepth {
+		return errSyntax
+	}
+	l := &lexer{s: src, c: c}
+	return (&parser{l: l}).list(false)
+}
+
+// ---- words and tokens ----
+
+type word struct {
+	text     string // after quote removal; expansions keep their source form
+	pattern  string // glob pattern form: quoted glob characters escaped
+	quoted   bool   // some part was quoted
+	expanded bool   // contains a parameter, command or arithmetic expansion
+	glob     bool   // contains an unquoted * ? or [
+	brace    bool   // looks like an unquoted brace expansion {a,b} / {1..3}
+	assign   bool   // NAME=value with an unquoted name
+	shape    string // text with each expansion and glob character as \x00
+}
+
+type wordBuilder struct {
+	text, pat, shape  strings.Builder
+	quoted, expanded  bool
+	glob, brace       bool
+	braceOpen, impure bool
+	eqPos             int
+	sawEq, lastWasDot bool
+}
+
+func (b *wordBuilder) unquoted(ch byte) {
+	switch ch {
+	case '*', '?', '[':
+		b.glob = true
+	case '{':
+		b.braceOpen = true
+	case ',':
+		if b.braceOpen {
+			b.brace = true
+		}
+	case '.':
+		if b.braceOpen && b.lastWasDot {
+			b.brace = true
+		}
+	case '=':
+		if !b.sawEq && !b.impure {
+			b.sawEq = true
+			b.eqPos = b.text.Len()
+		}
+	}
+	b.lastWasDot = ch == '.'
+	b.pat.WriteByte(ch)
+	b.text.WriteByte(ch)
+	if ch == '*' || ch == '?' || ch == '[' {
+		b.shape.WriteByte(0)
+	} else {
+		b.shape.WriteByte(ch)
+	}
+}
+
+func (b *wordBuilder) quotedChar(ch byte) {
+	b.quoted = true
+	b.impure = true
+	b.lastWasDot = false
+	if strings.IndexByte(`*?[\`, ch) >= 0 {
+		b.pat.WriteByte('\\')
+	}
+	b.pat.WriteByte(ch)
+	b.text.WriteByte(ch)
+	b.shape.WriteByte(ch)
+}
+
+// procsub: a process substitution expands to a path such as /dev/fd/63,
+// so the name it starts can only end in what follows it.
+func (b *wordBuilder) procsub() {
+	str := b.shape.String()
+	b.shape.Reset()
+	b.shape.WriteString(str[:len(str)-1])
+	b.shape.WriteString("/dev/fd/63")
+}
+
+func (b *wordBuilder) expansion(src string) {
+	b.expanded = true
+	b.impure = true
+	b.lastWasDot = false
+	b.text.WriteString(src)
+	b.pat.WriteString("*")
+	b.shape.WriteByte(0)
+}
+
+var assignNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?$`)
+
+func (b *wordBuilder) word() word {
+	text := b.text.String()
+	w := word{text: text, pattern: b.pat.String(), quoted: b.quoted, expanded: b.expanded, glob: b.glob, brace: b.brace, shape: b.shape.String()}
+	if b.sawEq && b.eqPos > 0 && assignNameRe.MatchString(text[:b.eqPos]) {
+		w.assign = true
+	}
+	return w
+}
+
+type tokKind int
+
+const (
+	tEOF tokKind = iota
+	tWord
+	tOp
+)
+
+type token struct {
+	kind tokKind
+	op   string
+	w    word
+}
+
+type heredoc struct {
+	delim          string
+	strip, literal bool
+}
+
+// ---- lexer ----
+
+type lexer struct {
+	s       string
+	i       int
+	c       *classifier
+	pending []heredoc
+}
+
+var operators = []string{";;&", ";;", ";&", "&&", "&>>", "&>", "||", "|&", "<<<", "<<-", "<<", "<&", "<>", ">>", ">&", ">|", ";", "&", "|", "(", ")", "<", ">"}
+
+func isDigit(ch byte) bool     { return ch >= '0' && ch <= '9' }
+func isNameStart(ch byte) bool { return ch == '_' || (ch|0x20 >= 'a' && ch|0x20 <= 'z') }
+func isNameChar(ch byte) bool  { return isNameStart(ch) || isDigit(ch) }
+func isBlank(ch byte) bool     { return ch == ' ' || ch == '\t' || ch == '\r' }
+func isOpChar(ch byte) bool    { return strings.IndexByte(";&|()<>", ch) >= 0 }
+
+func (l *lexer) next() (token, error) {
+	for {
+		for l.i < len(l.s) {
+			if isBlank(l.s[l.i]) {
+				l.i++
+				continue
+			}
+			if l.s[l.i] == '\\' && l.i+1 < len(l.s) && l.s[l.i+1] == '\n' {
+				l.i += 2
+				continue
+			}
+			break
+		}
+		if l.i >= len(l.s) {
+			return token{kind: tEOF}, nil
+		}
+		ch := l.s[l.i]
+		switch {
+		case ch == '#':
+			for l.i < len(l.s) && l.s[l.i] != '\n' {
+				l.i++
+			}
+			continue
+		case ch == '\n':
+			l.i++
+			if err := l.readHeredocs(); err != nil {
+				return token{}, err
+			}
+			return token{kind: tOp, op: "\n"}, nil
+		case isDigit(ch):
+			j := l.i
+			for j < len(l.s) && isDigit(l.s[j]) {
+				j++
+			}
+			if j < len(l.s) && (l.s[j] == '<' || l.s[j] == '>') && !(j+1 < len(l.s) && l.s[j+1] == '(') {
+				l.i = j
+				return l.operator(), nil
+			}
+		case (ch == '<' || ch == '>') && l.i+1 < len(l.s) && l.s[l.i+1] == '(':
+			return l.word()
+		case isOpChar(ch):
+			return l.operator(), nil
+		}
+		return l.word()
+	}
+}
+
+func (l *lexer) operator() token {
+	for _, op := range operators {
+		if strings.HasPrefix(l.s[l.i:], op) {
+			l.i += len(op)
+			return token{kind: tOp, op: op}
+		}
+	}
+	l.i++
+	return token{kind: tOp, op: l.s[l.i-1 : l.i]}
+}
+
+func (l *lexer) word() (token, error) {
+	b := &wordBuilder{}
+	start := l.i
+	for l.i < len(l.s) {
+		ch := l.s[l.i]
+		if l.i == start && (ch == '<' || ch == '>') && l.i+1 < len(l.s) && l.s[l.i+1] == '(' {
+			l.i += 2
+			b.expansion("<(…)")
+			b.procsub()
+			if err := l.nested(); err != nil {
+				return token{}, err
+			}
+			continue
+		}
+		if isBlank(ch) || ch == '\n' || isOpChar(ch) {
+			break
+		}
+		var err error
+		switch ch {
+		case '\\':
+			switch {
+			case l.i+1 >= len(l.s):
+				b.unquoted('\\')
+				l.i++
+			case l.s[l.i+1] == '\n':
+				l.i += 2
+			default:
+				b.quotedChar(l.s[l.i+1])
+				l.i += 2
+			}
+		case '\'':
+			end := strings.IndexByte(l.s[l.i+1:], '\'')
+			if end < 0 {
+				return token{}, errSyntax
+			}
+			b.quoted = true
+			for k := l.i + 1; k < l.i+1+end; k++ {
+				b.quotedChar(l.s[k])
+			}
+			l.i += end + 2
+		case '"':
+			l.i++
+			b.quoted = true
+			b.impure = true
+			err = l.double(b, '"')
+		case '$':
+			err = l.dollar(b, false)
+		case '`':
+			err = l.backtick(b)
+		default:
+			b.unquoted(ch)
+			l.i++
+		}
+		if err != nil {
+			return token{}, err
+		}
+	}
+	w := b.word()
+	if strings.Contains(strings.ToLower(w.text), "xcli") {
+		l.c.mentions = true
+	}
+	return token{kind: tWord, w: w}, nil
+}
+
+// double reads the inside of "..." (term '"') or an unquoted here-document
+// body (term 0, to the end of the input).
+func (l *lexer) double(b *wordBuilder, term byte) error {
+	for {
+		if l.i >= len(l.s) {
+			if term == 0 {
+				return nil
+			}
+			return errSyntax
+		}
+		ch := l.s[l.i]
+		if term != 0 && ch == term {
+			l.i++
+			return nil
+		}
+		var err error
+		switch ch {
+		case '\\':
+			if l.i+1 < len(l.s) {
+				nx := l.s[l.i+1]
+				if nx == '\n' {
+					l.i += 2
+					continue
+				}
+				if nx == '$' || nx == '`' || nx == '\\' || (nx == '"' && term == '"') {
+					b.quotedChar(nx)
+					l.i += 2
+					continue
+				}
+			}
+			b.quotedChar('\\')
+			l.i++
+		case '$':
+			err = l.dollar(b, true)
+		case '`':
+			err = l.backtick(b)
+		default:
+			b.quotedChar(ch)
+			l.i++
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (l *lexer) dollar(b *wordBuilder, inDouble bool) error {
+	i := l.i
+	lit := func() {
+		if inDouble {
+			b.quotedChar('$')
+		} else {
+			b.unquoted('$')
+		}
+		l.i++
+	}
+	if i+1 >= len(l.s) {
+		lit()
+		return nil
+	}
+	nx := l.s[i+1]
+	switch {
+	case nx == '\'' && !inDouble:
+		l.i += 2
+		return l.ansiC(b)
+	case nx == '"' && !inDouble:
+		l.i += 2
+		b.quoted = true
+		b.impure = true
+		return l.double(b, '"')
+	case nx == '(' && i+2 < len(l.s) && l.s[i+2] == '(':
+		l.i += 3
+		b.expansion("$((…))")
+		return l.arith()
+	case nx == '(':
+		l.i += 2
+		b.expansion("$(…)")
+		return l.nested()
+	case nx == '{':
+		l.i += 2
+		b.expansion("${…}")
+		return l.braceParam()
+	case isNameStart(nx):
+		j := i + 1
+		for j < len(l.s) && isNameChar(l.s[j]) {
+			j++
+		}
+		b.expansion(l.s[i:j])
+		l.i = j
+	case isDigit(nx) || strings.IndexByte("@*#?-$!", nx) >= 0:
+		b.expansion(l.s[i : i+2])
+		l.i += 2
+	default:
+		lit()
+	}
+	return nil
+}
+
+// nested parses a command list up to the matching ")" on this lexer.
+func (l *lexer) nested() error {
+	l.c.depth++
+	defer func() { l.c.depth-- }()
+	if l.c.depth > maxDepth {
+		return errSyntax
+	}
+	return (&parser{l: l}).list(true)
+}
+
+func (l *lexer) arith() error {
+	depth := 0
+	for l.i < len(l.s) {
+		var err error
+		switch ch := l.s[l.i]; ch {
+		case '(':
+			depth++
+			l.i++
+		case ')':
+			if depth == 0 {
+				if l.i+1 < len(l.s) && l.s[l.i+1] == ')' {
+					l.i += 2
+					return nil
+				}
+				return errSyntax
+			}
+			depth--
+			l.i++
+		case '$':
+			err = l.dollar(&wordBuilder{}, true)
+		case '`':
+			err = l.backtick(&wordBuilder{})
+		case '"':
+			l.i++
+			err = l.double(&wordBuilder{}, '"')
+		case '\\':
+			l.i += 2
+		default:
+			l.i++
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return errSyntax
+}
+
+func (l *lexer) braceParam() error {
+	depth := 1
+	for l.i < len(l.s) {
+		var err error
+		switch ch := l.s[l.i]; ch {
+		case '\\':
+			l.i += 2
+		case '\'':
+			end := strings.IndexByte(l.s[l.i+1:], '\'')
+			if end < 0 {
+				return errSyntax
+			}
+			l.i += end + 2
+		case '"':
+			l.i++
+			err = l.double(&wordBuilder{}, '"')
+		case '$':
+			err = l.dollar(&wordBuilder{}, true)
+		case '`':
+			err = l.backtick(&wordBuilder{})
+		case '{':
+			depth++
+			l.i++
+		case '}':
+			depth--
+			l.i++
+			if depth == 0 {
+				return nil
+			}
+		default:
+			l.i++
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return errSyntax
+}
+
+func (l *lexer) backtick(b *wordBuilder) error {
+	l.i++
+	var sb strings.Builder
+	for l.i < len(l.s) {
+		ch := l.s[l.i]
+		if ch == '\\' && l.i+1 < len(l.s) {
+			if nx := l.s[l.i+1]; nx == '`' || nx == '\\' || nx == '$' {
+				sb.WriteByte(nx)
+				l.i += 2
+				continue
+			}
+		}
+		if ch == '`' {
+			l.i++
+			b.expansion("`…`")
+			return l.c.run(sb.String())
+		}
+		sb.WriteByte(ch)
+		l.i++
+	}
+	return errSyntax
+}
+
+func (l *lexer) ansiC(b *wordBuilder) error {
+	b.quoted = true
+	b.impure = true
+	for l.i < len(l.s) {
+		ch := l.s[l.i]
+		if ch == '\'' {
+			l.i++
+			return nil
+		}
+		if ch != '\\' || l.i+1 >= len(l.s) {
+			b.quotedChar(ch)
+			l.i++
+			continue
+		}
+		nx := l.s[l.i+1]
+		l.i += 2
+		simple := map[byte]byte{'a': 7, 'b': 8, 'e': 27, 'E': 27, 'f': 12, 'n': 10, 'r': 13, 't': 9, 'v': 11, '\\': '\\', '\'': '\'', '"': '"', '?': '?'}
+		if v, ok := simple[nx]; ok {
+			b.quotedChar(v)
+			continue
+		}
+		switch {
+		case nx == 'x' || nx == 'u' || nx == 'U':
+			max := map[byte]int{'x': 2, 'u': 4, 'U': 8}[nx]
+			j := l.i
+			for j < len(l.s) && j-l.i < max && strings.IndexByte("0123456789abcdefABCDEF", l.s[j]) >= 0 {
+				j++
+			}
+			if j == l.i {
+				b.quotedChar('\\')
+				b.quotedChar(nx)
+				continue
+			}
+			v, _ := strconv.ParseUint(l.s[l.i:j], 16, 32)
+			l.i = j
+			if nx == 'x' {
+				b.quotedChar(byte(v))
+			} else {
+				for _, bb := range []byte(string(rune(v))) {
+					b.quotedChar(bb)
+				}
+			}
+		case nx >= '0' && nx <= '7':
+			v := int(nx - '0')
+			for k := 0; k < 2 && l.i < len(l.s) && l.s[l.i] >= '0' && l.s[l.i] <= '7'; k++ {
+				v = v*8 + int(l.s[l.i]-'0')
+				l.i++
+			}
+			b.quotedChar(byte(v))
+		case nx == 'c' && l.i < len(l.s):
+			b.quotedChar(l.s[l.i] & 0x1f)
+			l.i++
+		default:
+			b.quotedChar('\\')
+			b.quotedChar(nx)
+		}
+	}
+	return errSyntax
+}
+
+func (l *lexer) readHeredocs() error {
+	pend := l.pending
+	l.pending = nil
+	for _, h := range pend {
+		var body strings.Builder
+		for l.i < len(l.s) {
+			var line string
+			if end := strings.IndexByte(l.s[l.i:], '\n'); end < 0 {
+				line = l.s[l.i:]
+				l.i = len(l.s)
+			} else {
+				line = l.s[l.i : l.i+end]
+				l.i += end + 1
+			}
+			cmp := strings.TrimSuffix(line, "\r")
+			if h.strip {
+				cmp = strings.TrimLeft(cmp, "\t")
+			}
+			if cmp == h.delim {
+				break
+			}
+			body.WriteString(line)
+			body.WriteByte('\n')
+		}
+		if h.literal {
+			continue
+		}
+		l.c.depth++
+		if l.c.depth > maxDepth {
+			l.c.depth--
+			return errSyntax
+		}
+		sub := &lexer{s: body.String(), c: l.c}
+		err := sub.double(&wordBuilder{}, 0)
+		l.c.depth--
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- parser: splits the token stream into simple commands ----
+
+type caseState int
+
+const (
+	caseSubject caseState = iota
+	casePattern
+	caseBody
+)
+
+type parser struct{ l *lexer }
+
+func isRedirect(op string) bool {
+	switch op {
+	case "<", ">", ">>", "<<", "<<-", "<<<", "<&", ">&", "<>", ">|", "&>", "&>>":
+		return true
+	}
+	return false
+}
+
+func isKeyword(w word, kw string) bool { return !w.quoted && !w.expanded && w.text == kw }
+
+func (p *parser) list(inSub bool) error {
+	var args []word
+	var cases []caseState
+	redir := ""
+	paren := 0
+	forSkip, nameSkip := false, false
+	flush := func() {
+		if len(args) > 0 {
+			p.l.c.simple(args, false)
+		}
+		args = nil
+	}
+	for {
+		t, err := p.l.next()
+		if err != nil {
+			flush()
+			return err
+		}
+		inCase := len(cases) > 0
+		var top caseState
+		if inCase {
+			top = cases[len(cases)-1]
+		}
+		switch t.kind {
+		case tEOF:
+			flush()
+			if inSub {
+				return errSyntax
+			}
+			return nil
+		case tOp:
+			redir = ""
+			if isRedirect(t.op) {
+				redir = t.op
+				continue
+			}
+			if inCase && top != caseBody {
+				if t.op == ")" && top == casePattern {
+					cases[len(cases)-1] = caseBody
+				}
+				continue
+			}
+			switch t.op {
+			case "(":
+				flush()
+				paren++
+			case ")":
+				flush()
+				if paren > 0 {
+					paren--
+					continue
+				}
+				if inSub {
+					return nil
+				}
+				return errSyntax
+			case ";;", ";&", ";;&":
+				flush()
+				if inCase {
+					cases[len(cases)-1] = casePattern
+				}
+			default:
+				flush()
+				forSkip = false
+			}
+		case tWord:
+			w := t.w
+			if redir != "" {
+				if redir == "<<" || redir == "<<-" {
+					p.l.pending = append(p.l.pending, heredoc{delim: w.text, strip: redir == "<<-", literal: w.quoted})
+				}
+				redir = ""
+				continue
+			}
+			if inCase && top == caseSubject {
+				if isKeyword(w, "in") {
+					cases[len(cases)-1] = casePattern
+				}
+				continue
+			}
+			if inCase && top == casePattern {
+				if isKeyword(w, "esac") {
+					cases = cases[:len(cases)-1]
+				}
+				continue
+			}
+			if forSkip {
+				if isKeyword(w, "do") {
+					forSkip = false
+				}
+				continue
+			}
+			if nameSkip {
+				nameSkip = false
+				continue
+			}
+			if len(args) == 0 && !w.quoted && !w.expanded {
+				switch w.text {
+				case "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "coproc":
+					continue
+				case "case":
+					cases = append(cases, caseSubject)
+					continue
+				case "esac":
+					if inCase {
+						cases = cases[:len(cases)-1]
+					}
+					continue
+				case "for", "select":
+					forSkip = true
+					continue
+				case "function":
+					nameSkip = true
+					continue
+				}
+			}
+			if len(args) == 0 && w.assign {
+				continue
+			}
+			args = append(args, w)
+		}
+	}
+}
+
+// ---- classification of one simple command ----
+
+func base(s string) string {
+	s = strings.TrimRight(s, "/")
+	if s == "" {
+		return ""
+	}
+	return path.Base(s)
+}
+
+func isXcli(w word) bool { return strings.EqualFold(base(w.text), "xcli") }
+
+// mayBeXcli reports whether a command name built at run time (expansions
+// or glob characters between literal pieces) could still be xcli: its
+// literal pieces, at least three characters in all, fit into "xcli" in
+// order (x${z}cli, xcl$I, ${X}cli).
+// A name that is nothing but an expansion ($CMD) does not count.
+func mayBeXcli(w word) bool {
+	if !w.expanded && !w.glob {
+		return false
+	}
+	s := strings.ToLower(w.shape)
+	if i := strings.LastIndexByte(s, '/'); i >= 0 {
+		s = s[i+1:]
+	}
+	pieces := strings.Split(s, "\x00")
+	if len(pieces) < 2 || len(strings.Join(pieces, "")) < 3 {
+		return false
+	}
+	const target = "xcli"
+	first, last := pieces[0], pieces[len(pieces)-1]
+	if !strings.HasPrefix(target, first) {
+		return false
+	}
+	pos := len(first)
+	for _, p := range pieces[1 : len(pieces)-1] {
+		i := strings.Index(target[pos:], p)
+		if i < 0 {
+			return false
+		}
+		pos += i + len(p)
+	}
+	return strings.HasSuffix(target, last) && len(target)-len(last) >= pos
+}
+
+// wrappers maps a transparent wrapper to its flags that take a value.
+var wrappers = map[string]map[string]bool{
+	"command": {}, "builtin": {}, "nohup": {}, "noglob": {}, "time": {}, "busybox": {}, "toybox": {},
+	"exec":    {"-a": true},
+	"env":     {"-u": true, "-C": true, "-P": true},
+	"nice":    {"-n": true},
+	"stdbuf":  {"-i": true, "-o": true, "-e": true},
+	"timeout": {"-s": true, "-k": true},
+	"sudo":    {"-u": true, "-g": true, "-C": true, "-D": true, "-h": true, "-p": true, "-r": true, "-t": true, "-T": true, "-U": true, "-R": true},
+}
+
+func validAssign(t string) bool {
+	i := strings.IndexByte(t, '=')
+	return i > 0 && assignNameRe.MatchString(t[:i])
+}
+
+func texts(ws []word) string {
+	parts := make([]string, len(ws))
+	for i, w := range ws {
+		parts[i] = w.text
+	}
+	return strings.Join(parts, " ")
+}
+
+func anyExpanded(ws []word) bool {
+	for _, w := range ws {
+		if w.expanded || w.brace || w.glob {
+			return true
+		}
+	}
+	return false
+}
+
+// nested classifies text another program runs as a shell command line (a
+// -c string, a remote ssh command). Text that is not static asks.
+func (c *classifier) nested(ws []word, what string) {
+	if len(ws) == 0 {
+		return
+	}
+	if anyExpanded(ws) {
+		c.add(runner(what + " with text built at run time"))
+		return
+	}
+	if err := c.run(texts(ws)); err != nil {
+		c.add(runner(what + " with text that could not be parsed"))
+	}
+}
+
+// unwrap returns the index of the command word after any wrappers, or -1
+// when there is none (or the wrapper only looks a command up, or runs a
+// string, which unwrap classifies itself).
+func (c *classifier) unwrap(args []word) int {
+	i := 0
+	for i < len(args) {
+		if args[i].expanded {
+			return i
+		}
+		name := strings.ToLower(base(args[i].text))
+		vf, ok := wrappers[name]
+		if !ok {
+			return i
+		}
+		i++
+		for i < len(args) {
+			a := args[i]
+			t := a.text
+			if a.expanded {
+				return i
+			}
+			if t == "--" {
+				i++
+				break
+			}
+			if name == "env" && validAssign(t) {
+				i++
+				continue
+			}
+			if len(t) < 2 || t[0] != '-' {
+				break
+			}
+			if name == "command" && strings.ContainsAny(t[1:], "vV") {
+				return -1
+			}
+			if name == "env" && (strings.HasPrefix(t, "--split-string") || (!strings.HasPrefix(t, "--") && strings.ContainsRune(t, 'S'))) {
+				// env -S STRING ARGS...: STRING is split like a command line.
+				j := i + 1
+				var parts []word
+				if k := strings.IndexByte(t, '='); k >= 0 {
+					parts = append(parts, word{text: t[k+1:]})
+				} else if !strings.HasSuffix(t, "S") {
+					parts = append(parts, word{text: t[strings.IndexByte(t, 'S')+1:]})
+				} else if j < len(args) {
+					parts = append(parts, args[j])
+					j++
+				}
+				c.nested(append(parts, args[j:]...), "runs a command with env -S")
+				return -1
+			}
+			if vf[t] {
+				i += 2
+			} else {
+				i++
+			}
+		}
+		if name == "timeout" && i < len(args) {
+			i++ // the duration
+		}
+	}
+	return -1
+}
+
+// simple classifies one simple command. tailUnknown: more arguments are
+// appended at run time (the command of xargs, find -exec, parallel).
+func (c *classifier) simple(args []word, tailUnknown bool) {
+	i := c.unwrap(args)
+	if i < 0 || i >= len(args) {
+		return
+	}
+	cmd, rest := args[i], args[i+1:]
+	if isXcli(cmd) {
+		c.add(analyzeXcli(rest, "", tailUnknown))
+		return
+	}
+	if mayBeXcli(cmd) {
+		for _, a := range rest {
+			if isYesFlag(a.text) || a.expanded {
+				c.mentions = true
+				c.add(finding{kindUncertain, "This command's name is built at run time and may be xcli, and it may pass --yes, so it may send a request that changes data on X; check it before approving."})
+				return
+			}
+		}
+		return
+	}
+	if cmd.expanded {
+		c.add(runner("runs a command whose name comes from a shell expansion"))
+		return
+	}
+	name := strings.ToLower(base(cmd.text))
+	if c.runner(name, rest, tailUnknown) {
+		return
+	}
+	if quiet[name] {
+		return
+	}
+	// Any other command that has an xcli write among its arguments
+	// (caffeinate, unbuffer, go run ./cmd/xcli, ...).
+	for j, a := range rest {
+		if isXcli(a) {
+			if f := analyzeXcli(rest[j+1:], name, false); f.kind == kindWrite {
+				c.add(f)
+			}
+			return
+		}
+	}
+}
+
+// quiet commands only print or search text; an "xcli" argument to them is
+// data.
+var quiet = map[string]bool{
+	"echo": true, "printf": true, "man": true, "which": true, "type": true, "whatis": true, "apropos": true,
+	"grep": true, "egrep": true, "fgrep": true, "rg": true, "ag": true, "ack": true, "git": true,
+	"less": true, "more": true, "cat": true, "head": true, "tail": true, "tldr": true, "info": true,
+	"ls": true, "cd": true, "file": true, "stat": true, "wc": true, "brew": true, "gh": true,
+}
+
+func runner(what string) finding {
+	return finding{kindUncertain, "This command line mentions xcli and " + what + ", so it may run an xcli write; check it before approving."}
+}
+
+var shells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "mksh": true, "ash": true, "hush": true, "fish": true}
+
+func isInterpreter(name string) (string, bool) {
+	for _, p := range []string{"python", "pypy"} {
+		if strings.HasPrefix(name, p) {
+			return p, true
+		}
+	}
+	switch name {
+	case "node", "nodejs", "perl", "ruby", "php", "osascript", "lua", "deno", "bun", "rscript", "tclsh":
+		return name, true
+	}
+	return "", false
+}
+
+// skipOptions returns the index of the first operand, skipping options and
+// the values of those in valued (also accepted as --opt=value).
+func skipOptions(args []word, valued map[string]bool) int {
+	i := 0
+	for i < len(args) {
+		t := args[i].text
+		if args[i].expanded {
+			return i
+		}
+		if t == "--" {
+			return i + 1
+		}
+		if len(t) < 2 || t[0] != '-' {
+			return i
+		}
+		if valued[t] {
+			i += 2
+			continue
+		}
+		i++
+	}
+	return i
+}
+
+var (
+	sshValued   = set("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w", "-B")
+	watchValued = set("-n", "--interval", "-q", "--equexit")
+	xargsValued = set("-I", "-L", "-l", "-n", "-P", "-s", "-d", "-E", "-e", "-a", "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--max-lines", "--replace", "--eof", "--process-slot-var")
+	parValued   = set("-j", "-S", "--jobs", "--sshlogin", "-a", "--arg-file", "--delay", "--timeout", "-I", "--colsep", "--joblog", "--results", "--workdir", "--tmpdir")
+)
+
+func set(xs ...string) map[string]bool {
+	m := map[string]bool{}
+	for _, x := range xs {
+		m[x] = true
+	}
+	return m
+}
+
+// runner handles commands that run other commands. It returns false for
+// any other command. A command it can see (a literal -c string, a literal
+// argv) is classified; one it cannot asks.
+func (c *classifier) runner(name string, args []word, tailUnknown bool) bool {
+	switch name {
+	case "eval":
+		c.nested(args, "runs text as code with eval")
+	case "source", ".":
+		c.add(runner("runs a script with " + name))
+	case "tmux", "screen", "at", "batch":
+		c.add(runner("runs commands through " + name))
+	case "ssh":
+		i := skipOptions(args, sshValued)
+		if i < len(args) {
+			c.nested(args[i+1:], "runs a command on another machine with ssh")
+		}
+	case "watch":
+		i := skipOptions(args, watchValued)
+		exec := false
+		for _, a := range args[:i] {
+			if a.text == "-x" || a.text == "--exec" {
+				exec = true
+			}
+		}
+		if exec {
+			c.simple(args[i:], false)
+		} else {
+			c.nested(args[i:], "runs a command through watch")
+		}
+	case "xargs":
+		c.simple(args[skipOptions(args, xargsValued):], true)
+	case "parallel":
+		inner := args[skipOptions(args, parValued):]
+		for j, a := range inner {
+			if a.text == ":::" || a.text == "::::" || a.text == ":::+" {
+				inner = inner[:j]
+				break
+			}
+		}
+		if len(inner) > 0 {
+			c.simple(inner, true)
+		}
+	case "find":
+		for j := 0; j < len(args); j++ {
+			switch args[j].text {
+			case "-exec", "-execdir", "-ok", "-okdir":
+				k := j + 1
+				for k < len(args) && args[k].text != ";" && args[k].text != "+" {
+					k++
+				}
+				if k >= len(args) {
+					c.add(runner("runs commands with find " + args[j].text))
+					return true
+				}
+				c.simple(args[j+1:k], true)
+				j = k
+			}
+		}
+	case "su", "runuser", "script":
+		for j, a := range args {
+			if a.text == "-c" || a.text == "--command" || a.text == "--session-command" {
+				if j+1 < len(args) {
+					c.nested(args[j+1:j+2], "runs text as code with "+name+" -c")
+				} else {
+					c.add(runner("runs text as code with " + name + " -c"))
+				}
+				return true
+			}
+			if v, ok := strings.CutPrefix(a.text, "--command="); ok {
+				c.nested([]word{{text: v, expanded: a.expanded}}, "runs text as code with "+name+" -c")
+				return true
+			}
+		}
+	case "flock":
+		i := skipOptions(args, set("-w", "--timeout", "-E", "--conflict-exit-code"))
+		for j, a := range args[:min(i, len(args))] {
+			if a.text == "-c" || a.text == "--command" {
+				c.nested(args[j+1:min(j+2, len(args))], "runs text as code with flock -c")
+				return true
+			}
+		}
+		if i+1 < len(args) {
+			if args[i+1].text == "-c" || args[i+1].text == "--command" {
+				c.nested(args[i+2:min(i+3, len(args))], "runs text as code with flock -c")
+			} else {
+				c.simple(args[i+1:], tailUnknown)
+			}
+		}
+	case "awk", "gawk", "mawk", "nawk":
+		for _, a := range args {
+			if strings.Contains(a.text, "system") || strings.Contains(a.text, "| \"") || strings.Contains(a.text, "|\"") || strings.Contains(a.text, "getline") {
+				c.add(runner("runs commands from an awk program"))
+				break
+			}
+		}
+	default:
+		if shells[name] {
+			c.shell(name, args, tailUnknown)
+			return true
+		}
+		if canon, ok := isInterpreter(name); ok {
+			code, stdin := interpMode(args)
+			switch {
+			case code:
+				c.add(runner("runs a " + canon + " one-liner"))
+			case stdin:
+				c.add(runner("feeds code to " + canon + " on stdin"))
+			}
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+// shell classifies sh/bash/... : a literal -c string is classified; a
+// script read from stdin (a pipe or here-document) asks; a script file is
+// out of sight.
+func (c *classifier) shell(name string, args []word, tailUnknown bool) {
+	for i := 0; i < len(args); i++ {
+		t := args[i].text
+		switch {
+		case args[i].expanded:
+			return
+		case t == "-" || t == "-s":
+			c.add(runner("feeds a script to " + name + " on stdin"))
+			return
+		case t == "--":
+			if i+1 >= len(args) {
+				c.add(runner("feeds a script to " + name + " on stdin"))
+			}
+			return
+		case t == "--version" || t == "--help":
+			return
+		case strings.HasPrefix(t, "--"):
+			if t == "--rcfile" || t == "--init-file" {
+				i++
+			}
+		case len(t) > 1 && (t[0] == '-' || t[0] == '+'):
+			if t[0] == '-' && strings.ContainsRune(t[1:], 'c') {
+				// The first operand after the options is the code.
+				j := i + 1
+				for j < len(args) && len(args[j].text) > 1 && args[j].text[0] == '-' && !args[j].expanded {
+					if args[j].text == "--" {
+						j++
+						break
+					}
+					j++
+				}
+				if j >= len(args) {
+					c.add(runner("runs text as code with " + name + " -c"))
+					return
+				}
+				c.nested(args[j:j+1], "runs text as code with "+name+" -c")
+				if tailUnknown {
+					c.add(runner("runs text as code with " + name + " -c and arguments added at run time"))
+				}
+				return
+			}
+			if strings.ContainsAny(t[1:], "oO") {
+				i++
+			}
+		default:
+			return // a script file
+		}
+	}
+	if !tailUnknown {
+		c.add(runner("feeds a script to " + name + " on stdin"))
+	}
+}
+
+func interpMode(args []word) (code, stdin bool) {
+	for _, a := range args {
+		t := a.text
+		switch {
+		case a.expanded:
+			return false, false
+		case t == "-":
+			return false, true
+		case t == "--eval" || t == "--print" || strings.HasPrefix(t, "--eval=") || strings.HasPrefix(t, "--print=") || t == "eval":
+			return true, false
+		case strings.HasPrefix(t, "--"):
+		case len(t) > 1 && t[0] == '-':
+			if strings.ContainsAny(t[1:], "ceEpr") {
+				return true, false
+			}
+			if t == "-m" {
+				return false, false
+			}
+		default:
+			return false, false // a script file
+		}
+	}
+	return false, true
+}
+
+// ---- xcli arguments ----
+
+// ReadOnlyCommands are the xcli commands (by command path) that never send
+// a write and never change local data except caches, whatever their
+// arguments; an invocation of one is never asked about. A cmd test ties
+// this list to the real command tree.
+var ReadOnlyCommands = []string{
+	"read", "timeline", "mentions", "likes", "search", "user", "whoami", "bookmarks", "count",
+	"ops", "describe", "version", "help", "completion", "guard",
+	"dm list", "auth status", "auth check", "auth scopes", "spec version", "spec diff",
+}
+
+// WriteCommands are the curated commands that change data on X (with
+// --yes), with what they do. A cmd test checks that every curated command
+// is in exactly one of ReadOnlyCommands and WriteCommands.
+var WriteCommands = map[string]string{
+	"post": "publish to X", "thread": "publish to X", "delete": "delete a post on X", "upload": "upload media to X",
+	"like": "like a post on X", "unlike": "remove a like on X", "repost": "repost a post on X", "unrepost": "undo a repost on X",
+	"bookmark": "change your bookmarks on X", "unbookmark": "change your bookmarks on X",
+	"follow": "follow a user on X", "unfollow": "unfollow a user on X", "mute": "mute a user on X", "unmute": "unmute a user on X",
+	"block": "block a user on X", "unblock": "unblock a user on X", "hide-reply": "hide a reply on X", "unhide-reply": "unhide a reply on X",
+	"dm send": "send a direct message on X",
+}
+
+// localWrites are commands that change local data without --yes.
+var localWrites = map[string]string{
+	"auth setup":  "change xcli's stored X credentials",
+	"auth login":  "change xcli's stored X credentials (and sign in to X)",
+	"auth bearer": "change xcli's stored X credentials (and call X's token endpoint)",
+	"auth logout": "remove stored X credentials",
+	"spec update": "download the X API spec and replace xcli's local copy",
+}
+
+var readOnly = func() map[string]bool {
+	m := map[string]bool{}
+	for _, c := range ReadOnlyCommands {
+		m[c] = true
+	}
+	return m
+}()
+
+func isYesFlag(t string) bool {
+	if t == "--yes" {
+		return true
+	}
+	if v, ok := strings.CutPrefix(t, "--yes="); ok {
+		b, err := strconv.ParseBool(v)
+		return err != nil || b
+	}
+	return false
+}
+
+// globCouldBeFlag reports whether an unquoted glob could expand to a flag
+// that matters here (a file named like one in the current directory).
+func globCouldBeFlag(w word) bool {
+	if !w.glob || strings.Contains(w.pattern, "/") {
+		return false
+	}
+	for _, cand := range []string{"--yes", "--yes=1", "--yes=t", "--yes=T", "--yes=true", "--yes=TRUE", "--yes=True", "--yes=x", "--help=false", "--output", "--output=x"} {
+		ok, err := path.Match(w.pattern, cand)
+		if ok || err != nil {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	cmdWordRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
+	opIDRe    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,47}$`)
+	kebabRe   = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)+$`)
+	nameRe    = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,24}$`)
+)
+
+var apiMethods = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true, "HEAD": true}
+
+// describeXcli is "xcli post" / "xcli dm send" / "xcli call createPosts":
+// at most two command words, checked against strict patterns so no free
+// text (or credential) is ever echoed.
+func describeXcli(pos []word) (desc, path string) {
+	w1, w2 := "", ""
+	if len(pos) > 0 && !pos[0].expanded && cmdWordRe.MatchString(pos[0].text) {
+		w1 = pos[0].text
+	}
+	if w1 != "" && len(pos) > 1 && !pos[1].expanded {
+		t := pos[1].text
+		switch {
+		case w1 == "call" && opIDRe.MatchString(t):
+			w2 = t
+		case w1 == "api" && apiMethods[strings.ToUpper(t)]:
+			w2 = strings.ToUpper(t)
+		case (w1 == "dm" || w1 == "auth" || w1 == "spec") && cmdWordRe.MatchString(t):
+			w2 = t
+		case WriteCommands[w1] == "" && !readOnly[w1] && kebabRe.MatchString(t) && len(t) <= 40:
+			w2 = t
+		}
+	}
+	desc = "xcli"
+	path = w1
+	if w1 != "" {
+		desc += " " + w1
+	}
+	if w2 != "" {
+		desc += " " + w2
+		path += " " + w2
+	}
+	return desc, path
+}
+
+func effect(path string) string {
+	if e := WriteCommands[path]; e != "" {
+		return e
+	}
+	if e := localWrites[path]; e != "" {
+		return e
+	}
+	w1, _, _ := strings.Cut(path, " ")
+	if e := WriteCommands[w1]; e != "" {
+		return e
+	}
+	switch w1 {
+	case "dm":
+		return "send a direct message on X"
+	case "auth":
+		return "change xcli's stored X credentials"
+	case "spec":
+		return "replace xcli's local copy of the X API spec"
+	}
+	return "send a request that changes data on X"
+}
+
+// analyzeXcli classifies the arguments of one xcli invocation. via is the
+// command that runs xcli ("" when xcli is the command word); tailUnknown:
+// more arguments are appended at run time.
+//
+// Every argument is scanned, also after "--": pflag takes "--" as the value
+// of a flag that wants one (--output -- --yes), and the guard does not
+// model each command's flags.
+func analyzeXcli(args []word, via string, tailUnknown bool) finding {
+	var yes, help, helpUndone, unsafe, beforeCmd bool
+	output := false
+	var pos []word
+	skipValue := false
+	for k, a := range args {
+		t := a.text
+		risky := a.expanded || a.brace || globCouldBeFlag(a)
+		if risky {
+			unsafe = true
+			if len(pos) == 0 {
+				beforeCmd = true
+			}
+		}
+		if isYesFlag(t) {
+			yes = true
+		}
+		switch {
+		case t == "--help" || t == "-h":
+			help = true
+		case strings.HasPrefix(t, "--help=") || strings.HasPrefix(t, "-h="):
+			helpUndone = true
+		case t == "--output":
+			if k+1 >= len(args) || args[k+1].text != "-" || args[k+1].expanded {
+				output = true
+			}
+		case strings.HasPrefix(t, "--output="):
+			if t != "--output=-" || a.expanded {
+				output = true
+			}
+		}
+		if skipValue {
+			skipValue = false
+			continue
+		}
+		if !a.expanded && len(t) > 1 && t[0] == '-' {
+			if len(pos) == 0 {
+				for _, f := range GlobalValueFlags {
+					if t == "--"+f {
+						skipValue = true
+					}
+				}
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	desc, path := describeXcli(pos)
+	if !beforeCmd && len(pos) > 0 && !pos[0].expanded {
+		w1 := pos[0].text
+		w2 := ""
+		if len(pos) > 1 && !pos[1].expanded {
+			w2 = w1 + " " + pos[1].text
+		}
+		if w1 == "preview" || readOnly[w1] || (w2 != "" && readOnly[w2]) {
+			return finding{}
+		}
+		if w2 != "" && localWrites[w2] != "" {
+			return writeFinding(via, desc, "", localWrites[w2])
+		}
+	}
+	// --help wins over --yes only when nothing can undo it (--help=false).
+	helpOnly := help && !helpUndone && !unsafe && !tailUnknown
+	if yes && !helpOnly {
+		return writeFinding(via, desc, " --yes", effect(path))
+	}
+	if output && !helpOnly {
+		return writeFinding(via, desc+" … --output FILE", "", "write or overwrite a local file")
+	}
+	if via != "" {
+		return finding{}
+	}
+	switch {
+	case unsafe:
+		return finding{kindUncertain, fmt.Sprintf("`%s …` takes an argument from a shell expansion or glob that may carry --yes, so it may %s; approve only if you know what it expands to.", desc, effect(path))}
+	case tailUnknown:
+		return finding{kindUncertain, fmt.Sprintf("`%s …` gets more arguments at run time (xargs, find -exec, parallel) that may include --yes, so it may %s; approve only if you know what they are.", desc, effect(path))}
+	}
+	return finding{}
+}
+
+func writeFinding(via, desc, yes, eff string) finding {
+	cmd := desc
+	if yes != "" {
+		cmd += " …" + yes
+	}
+	if via != "" {
+		name := "another command"
+		if nameRe.MatchString(via) {
+			name = "`" + via + "`"
+		}
+		return finding{kindWrite, fmt.Sprintf("%s appears to run `%s`, which would %s; approve only if you asked for exactly this.", name, cmd, eff)}
+	}
+	return finding{kindWrite, fmt.Sprintf("`%s` would %s; approve only if you asked for exactly this.", cmd, eff)}
+}

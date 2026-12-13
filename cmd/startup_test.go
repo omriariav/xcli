@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -85,5 +86,45 @@ func TestBinaryDryRun(t *testing.T) {
 	err = c.Run()
 	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 3 {
 		t.Errorf("unconfirmed write: %v, want exit 3", err)
+	}
+}
+
+// The guard hook runs before every Bash call: time the whole process on a
+// typical event, and check the binary's exact output and exit code.
+func TestGuardHookProcess(t *testing.T) {
+	bin := buildBinary(t)
+	event := `{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cd ~/code/xcli && xcli post \"hello\" --yes","description":"post"}}`
+	var times []time.Duration
+	var out []byte
+	for i := 0; i < 7; i++ {
+		c := exec.Command(bin, "guard", "claude-code")
+		c.Env = binaryEnv(t)
+		c.Stdin = strings.NewReader(event)
+		start := time.Now()
+		o, err := c.Output()
+		times = append(times, time.Since(start))
+		if err != nil {
+			t.Fatalf("guard: %v", err)
+		}
+		out = o
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+	median := times[len(times)/2]
+	t.Logf("guard claude-code: median %v", median)
+	if median > 250*time.Millisecond {
+		t.Errorf("guard median %v over budget 250ms", median)
+	}
+	want := "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"`xcli post … --yes` would publish to X; approve only if you asked for exactly this.\"}}\n"
+	if string(out) != want {
+		t.Errorf("stdout = %q", out)
+	}
+	for _, in := range []string{"", "not json", `{"tool_name":"Bash","tool_input":{"command":"ls"}}`} {
+		c := exec.Command(bin, "guard", "claude-code")
+		c.Env = binaryEnv(t)
+		c.Stdin = strings.NewReader(in)
+		o, err := c.Output()
+		if err != nil || len(o) != 0 {
+			t.Errorf("%q: err %v stdout %q", in, err, o)
+		}
 	}
 }

@@ -1,0 +1,339 @@
+package guard
+
+import (
+	"math/rand"
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
+
+// want: "" silent, "write" an ask naming a write, "ask" an ask because a
+// write cannot be ruled out (expansion, code runner, parse failure).
+var cases = []struct {
+	cmd, want, reason string // reason: substring of the reason, optional
+}{
+	// Rule 3: writes.
+	{`xcli post hi --yes`, "write", "`xcli post … --yes` would publish to X"},
+	{`xcli post "--yes"`, "write", ""},
+	{`xcli post '--yes' hi`, "write", ""},
+	{`xcli post \--yes hi`, "write", ""},
+	{`xcli post $'--yes' hi`, "write", ""},
+	{`xcli post $'\x2d-yes' hi`, "write", ""},
+	{`xcli post $"--yes" hi`, "write", ""},
+	{`xcli post '$X' --yes`, "write", ""},
+	{`xcli post hi --yes=true`, "write", ""},
+	{`xcli post hi --yes=1`, "write", ""},
+	{`xcli post hi --yes=T`, "write", ""},
+	{`xcli post hi --yes=maybe`, "write", ""},
+	{`xcli --json post --yes hi`, "write", "`xcli post … --yes`"},
+	{`xcli --auth oauth1 delete 123 --yes`, "write", "delete a post on X"},
+	{`xcli --yes --auth=oauth2 bookmark 1`, "write", "change your bookmarks"},
+	{`xcli thread --from-file t.txt --yes`, "write", "publish to X"},
+	{`xcli upload cat.png --yes`, "write", "upload media"},
+	{`xcli dm send @x hi --yes`, "write", "`xcli dm send … --yes` would send a direct message"},
+	{`xcli follow @x --yes`, "write", "follow a user on X"},
+	{`xcli call createPosts --set text=hi --yes`, "write", "`xcli call createPosts … --yes`"},
+	{`xcli api POST /2/tweets --set text=hi --yes`, "write", "`xcli api POST … --yes`"},
+	{`xcli posts create-posts --body '{"text":"hi"}' --yes`, "write", "`xcli posts create-posts … --yes`"},
+	{`xcli auth logout --all --yes`, "write", "remove stored X credentials"},
+	// Review fixes: -- is not the end of flags when a flag takes it as a value.
+	{`xcli api POST /2/tweets --set text=hi --output -- --yes`, "write", "`xcli api POST … --yes`"},
+	// Names decoded or built at run time.
+	{`$'\x78cli' post hi --yes`, "write", ""},
+	{`xcl$'\151' post hi --yes`, "write", ""},
+	{`$'\u0078cli' post hi --yes`, "write", ""},
+	{`x${z}cli post hi --yes`, "ask", "built at run time"},
+	{`x$(true)cli post hi --yes`, "ask", "built at run time"},
+	{`xcl$I post hi --yes`, "ask", "built at run time"},
+	{`/usr/bin/x"$E"cli post hi --yes`, "ask", "built at run time"},
+	{`./xc?i post hi --yes`, "ask", "built at run time"},
+	{`x${z}cli read 1`, "", ""},
+	{`$CMD post hi --yes`, "", ""},
+	{`$X$Y post hi --yes`, "", ""},
+	{`${X}cli post hi --yes`, "ask", "built at run time"},
+	{`${X}li post hi --yes`, "", ""},
+	{` <()li<()`, "", ""},
+	{`<(true)xcli post --yes`, "ask", ""},
+	{`busybox sh -c 'xcli post hi --yes'`, "write", ""},
+	{`toybox sh -c 'xcli post hi --yes'`, "write", ""},
+	{`echo 'xcli post hi --yes' | busybox ash`, "ask", "on stdin"},
+	// Local changes without --yes.
+	{`xcli api GET /2/users/me --output me.json`, "write", "write or overwrite a local file"},
+	{`xcli api GET /2/users/me --output=me.json`, "write", "local file"},
+	{`xcli media get-media --output "$F"`, "write", "local file"},
+	{`xcli api GET /2/users/me --output -`, "", ""},
+	{`xcli api GET /2/users/me --output=-`, "", ""},
+	{`xcli auth setup`, "write", "change xcli's stored X credentials"},
+	{`xcli auth login --for bookmarks`, "write", "sign in"},
+	{`xcli auth bearer --token-stdin < t`, "write", "token endpoint"},
+	{`xcli auth logout --oauth1`, "write", "remove stored X credentials"},
+	{`xcli spec update`, "write", "replace xcli's local copy"},
+	{`xcli auth status`, "", ""},
+	{`xcli auth check createPosts --yes`, "", ""},
+	{`xcli auth scopes`, "", ""},
+	{`xcli spec version`, "", ""},
+	{`xcli spec diff ./new.json`, "", ""},
+	// Read-only commands stay silent whatever their arguments.
+	{`xcli search "$QUERY" --limit 5`, "", ""},
+	{`xcli read "$ID"`, "", ""},
+	{`xcli version --yes`, "", ""},
+	{`for id in $(cat ids); do xcli read "$id"; done`, "", ""},
+	{`xcli dm list --with "$U"`, "", ""},
+	{`xcli bookmarks --new --peek`, "", ""},
+	{`xcli ops --search "$Q"`, "", ""},
+	{`xcli $CMD hi`, "ask", ""},
+	{`xcli "$SUB" list`, "ask", ""},
+	{`xcli --auth $A read 1`, "ask", ""},
+	{`xcli dm $SUB @x hi`, "ask", ""},
+	// Runners whose inner command is static are classified, not asked.
+	{`bash -c 'cd /Users/x/code/xcli && make test'`, "", ""},
+	{`ssh server 'ls /opt/xcli'`, "", ""},
+	{`watch -n5 xcli bookmarks --new --peek`, "", ""},
+	{`ls f | xargs grep -l xcli`, "", ""},
+	{`find . -name '*.md' -exec grep -l xcli {} \;`, "", ""},
+	{`xcli post hi --yes --dry-run`, "write", ""},
+	{`xcli post secret-looking-text --yes`, "write", "`xcli post … --yes`"},
+	{`/usr/local/bin/xcli post hi --yes`, "write", ""},
+	{`./bin/xcli post hi --yes`, "write", ""},
+	{`~/go/bin/xcli post hi --yes`, "write", ""},
+	{`"$HOME/go/bin/xcli" post hi --yes`, "write", ""},
+	{`\xcli post hi --yes`, "write", ""},
+	{`XCLI post hi --yes`, "write", ""},
+	{`x""cli post hi --yes`, "write", ""},
+	{`x'c'li post hi --yes`, "write", ""},
+	{`xc\li post hi --yes`, "write", ""},
+	{`$'xcli' post hi --yes`, "write", ""},
+	{`FOO=1 BAR=2 xcli post hi --yes`, "write", ""},
+	{`command xcli post hi --yes`, "write", ""},
+	{`builtin xcli post hi --yes`, "write", ""},
+	{`exec -a name xcli post hi --yes`, "write", ""},
+	{`env -i A=1 -u B xcli post hi --yes`, "write", ""},
+	{`nohup xcli post hi --yes &`, "write", ""},
+	{`time -p xcli post hi --yes`, "write", ""},
+	{`timeout -s KILL 30s xcli post hi --yes`, "write", ""},
+	{`nice -n 5 xcli post hi --yes`, "write", ""},
+	{`stdbuf -oL xcli post hi --yes`, "write", ""},
+	{`noglob xcli post hi --yes`, "write", ""},
+	{`sudo -u me -E xcli post hi --yes`, "write", ""},
+	{`sudo -u me env A=1 timeout 5 /usr/local/bin/xcli --json follow @x --yes`, "write", ""},
+	// Compound commands: one part writes.
+	{`xcli read 1 && xcli like 1 --yes`, "write", "like a post"},
+	{`xcli read 1; xcli post hi --yes`, "write", ""},
+	{`xcli read 1 || xcli post hi --yes`, "write", ""},
+	{`xcli read 1 | xcli post hi --yes`, "write", ""},
+	{`xcli read 1 |& xcli post hi --yes`, "write", ""},
+	{"xcli read 1\nxcli post hi --yes", "write", ""},
+	{`cd ~/code/xcli && ./xcli post hi --yes > out.json 2>&1`, "write", ""},
+	{`xcli post hi --yes 2>/dev/null >>log`, "write", ""},
+	// Nesting.
+	{`echo "$(xcli post hi --yes)"`, "write", ""},
+	{"echo `xcli post hi --yes`", "write", ""},
+	{`(xcli post hi --yes)`, "write", ""},
+	{`{ xcli post hi --yes; }`, "write", ""},
+	{`if true; then xcli post hi --yes; fi`, "write", ""},
+	{`while read -r l; do xcli read "$l"; done < ids; xcli post hi --yes`, "write", ""},
+	{`case x in x) xcli post hi --yes;; esac`, "write", ""},
+	{`diff <(xcli post hi --yes) b`, "write", ""},
+	{`echo ${X:-$(xcli post hi --yes)}`, "write", ""},
+	{"cat <<EOF\n$(xcli post hi --yes)\nEOF", "write", ""},
+	{`f() { xcli post hi --yes; }`, "write", ""},
+	{`caffeinate xcli post hi --yes`, "write", "`caffeinate` appears to run `xcli post … --yes`"},
+	{`go run ./cmd/xcli post hi --yes`, "write", "`go` appears to run"},
+	// Rule 4: cannot be ruled out.
+	{`X=--yes; xcli post hi $X`, "ask", "shell expansion"},
+	{`xcli post hi "$FLAGS"`, "ask", "shell expansion"},
+	{`xcli post hi ${FLAGS}`, "ask", ""},
+	{`xcli post hi $(cat flags)`, "ask", ""},
+	{"xcli post hi `cat flags`", "ask", ""},
+	{`xcli post hi --{yes,no}`, "ask", ""},
+	{`xcli post hi --y*`, "ask", ""},
+	{`xcli post hi *`, "ask", ""},
+	{`for id in 1 2; do xcli like $id --yes; done`, "write", ""},
+	{`for id in 1 2; do xcli like $id; done`, "ask", ""},
+	{`xcli read "$URL"`, "", ""},
+	{`eval "xcli post hi --yes"`, "write", ""},
+	{`eval "$CMD" # xcli`, "ask", "eval"},
+	{`bash -c 'xcli post hi --yes'`, "write", ""},
+	{`CMD='xcli post'; bash -c "$CMD"`, "ask", "bash -c"},
+	{`sh -ec 'xcli post hi'`, "", ""},
+	{`zsh -lc "xcli whoami"`, "", ""},
+	{`echo 'xcli post hi --yes' | sh`, "ask", "feeds a script to sh on stdin"},
+	{"bash <<EOF\nxcli post hi --yes\nEOF", "ask", "on stdin"},
+	{`bash -s < script-with-xcli.sh`, "ask", ""},
+	{`echo 1 | xargs -I{} xcli like {} --yes`, "write", ""},
+	{`echo 1 | xargs xcli like`, "ask", "xargs"},
+	{`echo 1 | xargs xcli read`, "", ""},
+	{`source ./xcli-env.sh`, "ask", "source"},
+	{`. ./xcli-env.sh`, "ask", ""},
+	{`find . -name '*.txt' -exec xcli post --from-file {} --yes \;`, "write", ""},
+	{`find . -name '*.txt' -exec xcli post --from-file {} \;`, "ask", "find -exec"},
+	{`find . -exec sh -c 'xcli post "$1" --yes' _ {} \;`, "write", ""},
+	{`parallel xcli like ::: 1 2`, "ask", "parallel"},
+	{`parallel xcli read ::: 1 2`, "", ""},
+	{`python3 -c 'import os; os.system("xcli post hi --yes")'`, "ask", "python one-liner"},
+	{`node -e 'require("child_process").execSync("xcli post hi --yes")'`, "ask", "node one-liner"},
+	{`perl -e 'system("xcli post hi --yes")'`, "ask", ""},
+	{`ruby -e 'system("xcli post hi --yes")'`, "ask", ""},
+	{`echo 'import os; os.system("xcli post --yes")' | python3`, "ask", "on stdin"},
+	{`env -S 'xcli post hi --yes'`, "write", ""},
+	{`env -S "$X" # xcli`, "ask", "env -S"},
+	{`sudo sh -c 'xcli post hi --yes'`, "write", ""},
+	{`watch -n 60 xcli read 1`, "", ""},
+	{`watch -n 60 xcli post hi --yes`, "write", ""},
+	{`ssh box 'xcli post hi --yes'`, "write", ""},
+	{`ssh -p 22 box xcli like 1 --yes`, "write", ""},
+	{`ssh box "$REMOTE" # xcli`, "ask", "ssh"},
+	{`awk 'BEGIN { system("xcli post hi --yes") }'`, "ask", "awk"},
+	{`X=xcli; $X post hi --yes`, "ask", "name comes from a shell expansion"},
+	{`xcli post "unterminated --yes`, "ask", "could not be parsed"},
+	{`xcli post hi --yes )`, "write", ""},
+	{`echo $(xcli read 1`, "ask", "could not be parsed"},
+	// Rule 5: silent.
+	{`grep -rn -- "--yes" cmd/`, "", ""},
+	{`cd ~/code/xcli && grep -rn -- "--yes" cmd/`, "", ""},
+	{`git commit -m "xcli: require --yes"`, "", ""},
+	{`echo 'xcli post hi --yes'`, "", ""},
+	{`echo "xcli post hi --yes"`, "", ""},
+	{`echo xcli post hi --yes`, "", ""},
+	{`cat docs | grep xcli`, "", ""},
+	{`go test ./...`, "", ""},
+	{`xcli read 1`, "", ""},
+	{`xcli post hi`, "", ""},
+	{`xcli post hi --yes=false`, "", ""},
+	{`xcli post hi --yes=0`, "", ""},
+	{`xcli post -- --yes`, "write", ""},
+	{`xcli post -- $X`, "ask", ""},
+	{`xcli post "--" --yes`, "write", ""},
+	{`xcli preview post hi`, "", ""},
+	{`xcli preview post hi --yes`, "", ""},
+	{`xcli --json preview follow @x --yes`, "", ""},
+	{`xcli help post --yes`, "", ""},
+	{`xcli post --help --yes`, "", ""},
+	{`xcli post -h --yes`, "", ""},
+	{`xcli preview post $X`, "", ""},
+	{`xcli auth status`, "", ""},
+	{`xcli read https://x.com/a/status/1?s=20`, "", ""},
+	{`cd /path/to/xcli && make build`, "", ""},
+	{"cat <<EOF > notes.md\nxcli post --yes\nEOF", "", ""},
+	{"cat <<'EOF'\n$(xcli post hi --yes)\nEOF", "", ""},
+	{"tee notes <<-EOF\n\txcli post --yes\n\tEOF\nxcli read 1", "", ""},
+	{`# xcli post hi --yes`, "", ""},
+	{`xcli read 1 # then xcli post hi --yes`, "", ""},
+	{`command -v xcli`, "", ""},
+	{`which xcli && xcli version`, "", ""},
+	{`ls ~/code/xcli`, "", ""},
+	{`man xcli`, "", ""},
+	{`bash ./scripts/build-xcli.sh`, "", ""},
+	{`python3 tools/xcli_report.py --yes`, "", ""},
+	{`case "$1" in post) xcli post hi;; esac`, "", ""},
+	{`for f in *.go; do gofmt -l "$f"; done # xcli`, "", ""},
+	{`xcli --version`, "", ""},
+	{`git log --oneline -- internal/guard # xcli`, "", ""},
+	// No xcli text: never an opinion, even with runners or garbage.
+	{`eval "$CMD"`, "", ""},
+	{`bash -c 'post --yes'`, "", ""},
+	{`echo "unterminated`, "", ""},
+	{`)))(((`, "", ""},
+	{``, "", ""},
+	// Garbage that mentions xcli.
+	{`xcli ))) --yes`, "ask", "could not be parsed"},
+	{"xcli post \x00 --yes", "write", ""},
+	{`$(((xcli`, "ask", ""},
+	{"`xcli post --yes", "ask", "could not be parsed"},
+}
+
+func TestClassify(t *testing.T) {
+	if len(cases) < 80 {
+		t.Fatalf("only %d cases", len(cases))
+	}
+	for _, c := range cases {
+		d := Classify(c.cmd)
+		got := ""
+		if d.Ask {
+			got = "ask"
+			if strings.Contains(d.Reason, "` would ") || strings.Contains(d.Reason, "appears to run") {
+				got = "write"
+			}
+		}
+		if got != c.want {
+			t.Errorf("%q: got %q (%s), want %q", c.cmd, got, d.Reason, c.want)
+			continue
+		}
+		if c.reason != "" && !strings.Contains(d.Reason, c.reason) {
+			t.Errorf("%q: reason %q does not contain %q", c.cmd, d.Reason, c.reason)
+		}
+		checkDecision(t, c.cmd, d)
+	}
+}
+
+// checkDecision holds for every input: Reason iff Ask, one sentence, short,
+// no echo of free text, and no opinion without the text "xcli".
+func checkDecision(t *testing.T, cmd string, d Decision) {
+	t.Helper()
+	if d.Ask != (d.Reason != "") {
+		t.Errorf("%q: Ask %v with reason %q", cmd, d.Ask, d.Reason)
+	}
+	// Without the text "xcli", only a name decoded from $'..' escapes or
+	// built at run time can be xcli.
+	if d.Ask && !mentionsXcli(cmd) && !strings.ContainsAny(cmd, "$`*?[") {
+		t.Errorf("%q: asked without the text xcli", cmd)
+	}
+	if len(d.Reason) > 240 || strings.ContainsAny(d.Reason, "\n\r") || !utf8.ValidString(d.Reason) {
+		t.Errorf("%q: bad reason %q", cmd, d.Reason)
+	}
+	for _, secret := range []string{"secret-looking-text", "hi", "{}", "cat.png"} {
+		if strings.Contains(d.Reason, "`xcli post "+secret) {
+			t.Errorf("%q: reason echoes argument text: %q", cmd, d.Reason)
+		}
+	}
+}
+
+func TestGlobalValueFlagsShape(t *testing.T) {
+	for _, f := range GlobalValueFlags {
+		if strings.HasPrefix(f, "-") || f == "" {
+			t.Errorf("flag %q", f)
+		}
+	}
+}
+
+// TestClassifyRandom feeds many random shell-ish lines; Classify must not
+// panic and must keep the Decision invariants.
+func TestClassifyRandom(t *testing.T) {
+	atoms := []string{"xcli", " ", "post", "--yes", "--", "'", `"`, "$", "(", ")", "`", "{", "}", ";", "&&", "|", "\n", "<<", "EOF", "\\", "$(", "${", "*", "#", "bash", "-c", "eval", "case", "in", "esac", ";;", "for", "do", "done", "<(", "$'", "=", "x", "preview", "-h"}
+	r := rand.New(rand.NewSource(1))
+	for i := 0; i < 20000; i++ {
+		var b strings.Builder
+		for n := r.Intn(30); n >= 0; n-- {
+			b.WriteString(atoms[r.Intn(len(atoms))])
+		}
+		cmd := b.String()
+		checkDecision(t, cmd, Classify(cmd))
+	}
+}
+
+func TestDeepNestingIsBounded(t *testing.T) {
+	deep := strings.Repeat("$(", 5000) + "xcli post --yes" + strings.Repeat(")", 5000)
+	if d := Classify(deep); !d.Ask {
+		t.Error("deep nesting: no ask")
+	}
+	big := "xcli read 1; " + strings.Repeat("echo hello world; ", 60000)
+	if d := Classify(big); d.Ask {
+		t.Errorf("large silent line: %s", d.Reason)
+	}
+}
+
+func FuzzClassify(f *testing.F) {
+	for _, c := range cases {
+		f.Add(c.cmd)
+	}
+	f.Fuzz(func(t *testing.T, cmd string) {
+		checkDecision(t, cmd, Classify(cmd))
+	})
+}
+
+func BenchmarkClassify(b *testing.B) {
+	cmd := `cd ~/code/xcli && xcli --json post "hello world, this is a typical post" --reply-to 12345 --yes 2>&1 | tee out.json`
+	for i := 0; i < b.N; i++ {
+		Classify(cmd)
+	}
+}

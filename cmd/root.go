@@ -31,7 +31,7 @@ const (
 )
 
 // builtinNames are the top-level commands cmd defines itself.
-var builtinNames = []string{"ops", "describe", "call", "api", "auth", "spec", "version", "preview", "help", "completion"}
+var builtinNames = []string{"ops", "describe", "call", "api", "auth", "spec", "version", "preview", "guard", "help", "completion"}
 
 // knownGroups are the generated group names of the embedded spec. They are
 // fixed here (a test keeps them equal to the embedded registry's groups)
@@ -88,6 +88,11 @@ func Execute() error {
 // run builds the command tree and executes args. It returns the exit code;
 // every error has already been printed to stderr as one line of JSON.
 func run(ctx context.Context, d deps, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	// The PreToolUse hook runs before every shell command: answer it before
+	// building anything (no registry, store, client or state).
+	if len(args) == 2 && args[0] == "guard" && args[1] == "claude-code" {
+		return guardClaudeCode(stdin, stdout)
+	}
 	a := &app.App{Out: stdout, ErrOut: stderr, In: stdin, NewStore: d.newStore, LoadRegistry: d.loadRegistry}
 	a.NewClient = func() (xapi.Requester, error) { return d.newClient(a) }
 	root := newRoot(a, d)
@@ -196,6 +201,7 @@ the exit code says what failed: 1 error, 2 usage, 3 confirmation required,
 		newAPICommand(a),
 		newSpecCommand(a, d),
 		newPreviewCommand(d),
+		newGuardCommand(),
 	} {
 		c.GroupID = groupCore
 		root.AddCommand(c)

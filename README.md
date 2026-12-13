@@ -11,7 +11,7 @@ An unofficial command-line client for the X API v2. Every operation in X's publi
 go install github.com/omriariav/xcli/cmd/xcli@latest
 ```
 
-Pin a release with `@v0.1.1`. A `go install` build reports `commit: unknown` in `xcli version`; only `make build` and `make install` stamp the commit and build date.
+Pin a release with `@v0.1.2`. A `go install` build reports `commit: unknown` in `xcli version`; only `make build` and `make install` stamp the commit and build date.
 
 From a checkout (Go 1.26 or later):
 
@@ -120,13 +120,42 @@ xcli preview follow @xdevelopers
 xcli preview call createPosts --set text=hi
 ```
 
-**For agent harnesses.** Harnesses pre-approve shell commands by prefix, but `--yes` and `--dry-run=false` can appear anywhere on a command line, so no prefix rule on a write command separates a preview from a send. `xcli preview` is a prefix that is safe to pre-approve. Pre-approve the read commands you need and `xcli preview`, never a blanket `xcli` rule, and let every write go through the harness's own approval. In Claude Code:
+**For agent harnesses.** Harnesses pre-approve shell commands by prefix, but `--yes` and `--dry-run=false` can appear anywhere on a command line, so no prefix rule on a write command separates a preview from a send. Use three layers, in this order:
+
+1. `xcli` itself refuses any write without `--yes` (the guard above).
+2. Pre-approve only read commands and `xcli preview`, never a blanket `xcli` rule, and let every write go through the harness's own approval. In Claude Code:
 
 ```json
 { "permissions": { "allow": ["Bash(xcli preview:*)", "Bash(xcli read:*)", "Bash(xcli search:*)"] } }
 ```
 
-A prefix rule is not a security boundary: it does nothing if the user allows `xcli` broadly, and a read command you allow still spends API credit.
+3. Register `xcli guard claude-code` as a PreToolUse hook, so that a write asks even where `xcli` is allowed broadly. The hook reads the Claude Code event on stdin and prints one JSON line with `permissionDecision: "ask"` and a reason, or nothing. It always exits 0, never touches the network, credentials, state or the spec, and takes a few milliseconds. In your own `.claude/settings.json` use the fail-open form (the same text is in `xcli guard claude-code --help`):
+
+```json
+{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command",
+  "command":"command -v xcli >/dev/null 2>&1 || exit 0; out=$(xcli guard claude-code 2>/dev/null) || exit 0; printf '%s' \"$out\""}]}]}}
+```
+
+It fails open because an `xcli` older than v0.1.2 exits 2 for the unknown `guard` command, and a hook that exits 2 blocks every Bash call. The `x` plugin for Claude Code ships this hook. `xcli guard` is hidden from `xcli --help`.
+
+**What the guard asks about:**
+
+- an `xcli` command that sends with `--yes`, anywhere on the line, also after `--`;
+- `xcli` commands that change local things without `--yes`: `--output FILE` (not `-`), `auth setup`, `auth login`, `auth bearer`, `auth logout`, and `spec update`;
+- lines where a write cannot be ruled out: text run as code that is built at run time, or an `xcli` command word or flag that comes from an expansion.
+
+**What it stays silent about:** the read-only commands, whatever their arguments (`read`, `timeline`, `mentions`, `likes`, `search`, `user`, `whoami`, `bookmarks`, `count`, `ops`, `describe`, `version`, `help`, `completion`, `guard`, `dm list`, `auth status`, `auth check`, `auth scopes`, `spec version`, `spec diff`; the list is `guard.ReadOnlyCommands`), `xcli preview`, and commands that only mention `xcli`, including runners whose inner command is static and harmless (`bash -c 'cd .../xcli && make test'`). Two caches are written silently by reads and are not asked about: the `bookmarks --new` baseline and the cached identity and handle lookups in `state.json`.
+
+**What the guard does not catch.** It reads the command line only, and a shell command line can build any command at run time. It misses:
+
+- an alias, function or variable defined in an earlier tool call;
+- a script, Makefile target, npm script, git alias or cron job that runs `xcli`;
+- a renamed or linked binary;
+- a name built entirely at run time, with no "xcli" text or fitting literal pieces (`$CMD`, `$(printf '\x78cli')`);
+- a shell, interpreter or runner that is not on its list and runs commands from its arguments or config (sed's `e`, `vim -c`, make, editors, launchctl);
+- a few shell constructs its lexer does not parse, which mostly end as "could not parse" and ask.
+
+It is a tripwire for the ordinary case and for careless or naively injected commands, not a sandbox, and a prefix rule is still not a security boundary: it does nothing if the user allows `xcli` broadly and has no hook. How the hook behaves in bypass-permissions mode is not documented by Claude Code and was not tested. In dontAsk mode an "ask" becomes a denial.
 
 ## Finding and calling any endpoint
 
@@ -181,6 +210,7 @@ Read commands print markdown by default and the raw payload with `--json`. Write
 | `likes` | Posts a user liked (default: you) |
 | `bookmarks` | Your bookmarks; `--new` shows only what is new since the last `--new` run, `--folder` lists a folder |
 | `preview <command>` | Print what a command would send (its `--dry-run` output); never sends or writes anything |
+| `guard claude-code` | Claude Code PreToolUse hook that asks before an xcli write (hidden from `xcli --help`) |
 | `like`, `unlike` | Like or unlike a post |
 | `repost`, `unrepost` | Repost or undo |
 | `bookmark`, `unbookmark` | Bookmark or remove (OAuth 2.0 only) |
@@ -322,6 +352,8 @@ internal/render/       markdown renderers
 ```
 
 To add a curated command: create `internal/cmds/<area>` exporting `func Commands(a *app.App) []*cobra.Command`, and a file `cmd/curated_<area>.go` containing only `func init() { registerCurated(<area>.Commands) }`. A curated name must not equal a generated group name (`posts`, `users`, `chat`, ...) or a built-in (`ops`, `describe`, `call`, `api`, `auth`, `spec`, `version`, `help`, `completion`); `xcli` panics at startup and a test fails if it does. Reach the API only through `App.Call`, `App.Paginate` and `App.Send`, and test with `internal/apptest`. See [CLAUDE.md](CLAUDE.md).
+
+Verified in Claude Code (2.1.346, headless, 2026-12-13): with an allow rule for all of `xcli` and the hook registered, `xcli post hi --yes` and `cd . && xcli like 5 --yes` were stopped with the guard's reason, while `xcli read`, `xcli preview post`, `xcli bookmarks --new` and `echo 'xcli post hi --yes'` ran; without the hook the same write ran. With only the allow rule `Bash(xcli read:*)`, `xcli read 1` ran and these were not allowed: `xcli post hi --yes`, `xcli users list`, `X=1 xcli read 2`, `xcli read 3 && xcli post bye --yes`, an absolute path to xcli, and `xcli readx 5`.
 
 ## Third-party material
 

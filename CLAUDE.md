@@ -16,6 +16,7 @@
 - **Spec**: `internal/spec/` - embedded `openapi.json.gz`, operation registry, schema resolution; `gen/` regenerates the embed
 - **App**: `internal/app/` - `App.Send` (mutation guard, `--dry-run`), `Call`, `Paginate`, post and user reference resolution, `$XCLI_HOME/state.json`
 - **Preview**: `cmd/preview.go` (`xcli preview`, the `app.PreviewAnnotation` opt-in) and `internal/app/preview.go` (preview mode: refusing requester, read-only store and state)
+- **Guard**: `cmd/guard.go` (`xcli guard claude-code`, hidden) and `internal/guard/` (shell-line classifier)
 - **Output**: `internal/printer/` - stdout and stderr emitters
 - **Test helpers**: `internal/apptest/` - `FakeRequester`, `NewApp`
 - **Curated commands**: `internal/cmds/<area>/` (`read`, `engage`, `publish`: post, thread, count, delete, upload and the character counter) and `internal/render/` (markdown)
@@ -37,7 +38,8 @@ These must not be broken. Tests enforce most of them.
 11. Every auth error carries the exact fixing command in its `fix` field. A failed keychain read means the credential is unknown, never absent: do not report "not configured" or prompt for re-entry.
 12. `auth logout` and every other destructive command go through the `--yes` guard (without it: preview, exit 3).
 13. `xcli preview` must never send a request or write credentials, state or files. Commands built in `cmd/` (auth, spec, ops, describe, completion) are unmarked and refused under preview. Curated commands are marked previewable in bulk (`markCuratedPreviewable`, `markPreviewable`: `app.PreviewAnnotation` is set to "true" unless the command already set it), so a curated command is previewable by default. A curated command that writes local state or files outside `App`, `State` and the credential store must set `app.PreviewAnnotation` to "false" itself, because the backstops cover only those layers (request client, credential store, state file, `--output` writes, and the refusing HTTP transport for spec downloads and OAuth).
-14. Dependencies are the standard library, cobra, `golang.org/x/oauth2` and `go-keyring`. Do not add a module without asking.
+14. `xcli guard claude-code` always exits 0 and prints nothing or exactly one JSON line. It never builds the app, registry, store or client (no network, credentials, state or spec), and it errs towards asking. Every curated command must be in exactly one of `guard.ReadOnlyCommands` and `guard.WriteCommands` (a test enforces it). A new command that writes locally without `--yes`, a new flag that writes a file, any new flag that can enable sending, and any new never-sending command like `preview`, must be added to the guard's rules in `internal/guard`, with a test.
+15. Dependencies are the standard library, cobra, `golang.org/x/oauth2` and `go-keyring`. Do not add a module without asking.
 
 ## Checks
 
