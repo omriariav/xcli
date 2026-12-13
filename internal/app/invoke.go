@@ -140,7 +140,7 @@ func (a *App) Invoke(ctx context.Context, inv *Invocation) error {
 	if inv.Limit < 0 || inv.MaxPages < 0 || inv.MaxEvents < 0 {
 		return xerr.Usagef("--limit, --max-pages and --max-events must not be negative")
 	}
-	if op.Binary && inv.Output == "" && !a.Opts.DryRun {
+	if op.Binary && inv.Output == "" && !a.dryRun() {
 		return xerr.Usagef("%s returns binary data: pass --output FILE (or --output - for stdout)", op.ID)
 	}
 
@@ -224,7 +224,7 @@ func (a *App) runStream(ctx context.Context, op *spec.Operation, req *xapi.Reque
 }
 
 func (a *App) runBinary(ctx context.Context, op *spec.Operation, req *xapi.Request, output string) error {
-	if a.Opts.DryRun {
+	if a.dryRun() {
 		_, err := a.Send(ctx, op, req)
 		return err
 	}
@@ -237,6 +237,9 @@ func (a *App) runBinary(ctx context.Context, op *spec.Operation, req *xapi.Reque
 		req.Sink = a.out()
 		_, err := a.Send(ctx, op, req)
 		return err
+	}
+	if a.Previewing() {
+		return PreviewRefusal("writes an --output file")
 	}
 	tmp := output + ".part"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)

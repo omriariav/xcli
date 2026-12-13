@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/omriariav/xcli/internal/auth"
@@ -84,6 +85,8 @@ type App struct {
 
 	warnMu   sync.Mutex
 	warnings []string
+
+	previewing atomic.Bool
 }
 
 // Warn writes one warning line to stderr ("xcli: warning: ...") and records
@@ -128,6 +131,9 @@ func (a *App) Client() (xapi.Requester, error) {
 		} else {
 			a.client, a.clientErr = a.NewClient()
 		}
+		if a.client != nil && a.Previewing() {
+			a.client = previewRequester{a.client}
+		}
 	}
 	return a.client, a.clientErr
 }
@@ -143,6 +149,9 @@ func (a *App) Store() (auth.Store, error) {
 			f = auth.NewStore
 		}
 		a.store, a.storeErr = f()
+		if a.store != nil && a.Previewing() {
+			a.store = readOnlyStore{a.store}
+		}
 	}
 	return a.store, a.storeErr
 }
@@ -168,6 +177,7 @@ func (a *App) State() *State {
 	defer a.stateMu.Unlock()
 	if a.state == nil {
 		a.state = NewState(a.HomeDir())
+		a.state.readOnly = a.Previewing()
 	}
 	return a.state
 }

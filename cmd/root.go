@@ -31,7 +31,7 @@ const (
 )
 
 // builtinNames are the top-level commands cmd defines itself.
-var builtinNames = []string{"ops", "describe", "call", "api", "auth", "spec", "version", "help", "completion"}
+var builtinNames = []string{"ops", "describe", "call", "api", "auth", "spec", "version", "preview", "help", "completion"}
 
 // knownGroups are the generated group names of the embedded spec. They are
 // fixed here (a test keeps them equal to the embedded registry's groups)
@@ -159,7 +159,8 @@ Every operation in X's OpenAPI spec is a command: "xcli <group> <command>"
 or "xcli call <operationId>". Find them with "xcli ops --search TEXT" and
 read one with "xcli describe <operationId>". Requests that change data
 (any method but GET) are only sent with --yes; --dry-run prints any
-request without sending it.
+request without sending it, and "xcli preview <command>" does the same
+with a guarantee: it never sends and never writes anything.
 
 Results go to stdout as JSON; errors go to stderr as one line of JSON, and
 the exit code says what failed: 1 error, 2 usage, 3 confirmation required,
@@ -194,6 +195,7 @@ the exit code says what failed: 1 error, 2 usage, 3 confirmation required,
 		newCallCommand(a),
 		newAPICommand(a),
 		newSpecCommand(a, d),
+		newPreviewCommand(d),
 	} {
 		c.GroupID = groupCore
 		root.AddCommand(c)
@@ -205,6 +207,15 @@ the exit code says what failed: 1 error, 2 usage, 3 confirmation required,
 	}
 	if addCurated(root, a) > 0 {
 		root.AddGroup(&cobra.Group{ID: groupCurated, Title: "Everyday commands:"})
+	}
+	// The help command is created now (not lazily at execution; it needs
+	// the subcommands above) so it can be marked previewable: `xcli preview
+	// help post` just prints help.
+	root.InitDefaultHelpCmd()
+	for _, c := range root.Commands() {
+		if c.Name() == "help" {
+			markPreviewable(c)
+		}
 	}
 	return root
 }

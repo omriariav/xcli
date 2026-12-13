@@ -100,7 +100,7 @@ func newOperationCommand(a *app.App, op *spec.Operation, use string) *cobra.Comm
 		Long:        longDescription(op),
 		Example:     "  " + exampleInvocation(op, false),
 		Args:        noArgs,
-		Annotations: map[string]string{"operationId": op.ID},
+		Annotations: map[string]string{"operationId": op.ID, app.PreviewAnnotation: "true"},
 	}
 	f := c.Flags()
 	f.SortFlags = false
@@ -386,6 +386,7 @@ The flags are the operation's parameters, exactly as for the generated
 "xcli <group> <command>" form; "xcli call <operation> --help" lists them.`,
 		Example:            "  xcli call getUsersByUsername --username xdevelopers\n  xcli call createPosts --body '{\"text\":\"hello\"}' --dry-run",
 		DisableFlagParsing: true,
+		Annotations:        map[string]string{app.PreviewAnnotation: "true"},
 	}
 	c.RunE = func(c *cobra.Command, args []string) error {
 		opName, rest, err := splitCallArgs(args)
@@ -419,6 +420,11 @@ The flags are the operation's parameters, exactly as for the generated
 			return sub.Help()
 		}
 		if err := noArgs(sub, sub.Flags().Args()); err != nil {
+			return err
+		}
+		// The operation's flags (persistent ones included) were parsed
+		// only now: re-check them under preview.
+		if err := checkPreviewFlags(sub, a); err != nil {
 			return err
 		}
 		return sub.RunE(sub, sub.Flags().Args())

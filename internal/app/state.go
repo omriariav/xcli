@@ -12,8 +12,9 @@ import (
 // atomic (temp file + rename); the directory is created 0700 and the file
 // 0600. A missing or corrupt file reads as empty.
 type State struct {
-	path string
-	mu   sync.Mutex
+	path     string
+	mu       sync.Mutex
+	readOnly bool // preview mode: Set refuses
 }
 
 // NewState returns the state stored in dir/state.json.
@@ -52,6 +53,9 @@ func (s *State) Get(key string, v any) bool {
 func (s *State) Set(key string, v any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.readOnly {
+		return PreviewRefusal("writes the state file")
+	}
 	m := s.read()
 	if v == nil {
 		delete(m, key)

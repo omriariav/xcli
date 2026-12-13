@@ -57,7 +57,7 @@ func (a *App) gate(op *spec.Operation, req *xapi.Request) error {
 	if req == nil {
 		return xerr.Usagef("no request")
 	}
-	if a.Opts.DryRun {
+	if a.dryRun() {
 		p := a.PreviewFor(op, req)
 		p.DryRun = true
 		if err := printer.JSON(a.out(), p); err != nil {
@@ -78,7 +78,7 @@ func (a *App) gate(op *spec.Operation, req *xapi.Request) error {
 // the guard or the dry run, so callers can skip work (such as resolving
 // "me") that only matters for a request that will really be sent.
 func (a *App) Blocked(method string) bool {
-	return a.Opts.DryRun || (strings.ToUpper(method) != http.MethodGet && !a.Opts.Yes)
+	return a.dryRun() || (strings.ToUpper(method) != http.MethodGet && !a.Opts.Yes)
 }
 
 func (a *App) prepare(op *spec.Operation, req *xapi.Request) {

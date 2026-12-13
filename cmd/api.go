@@ -30,6 +30,7 @@ its auth schemes and scopes; any other path may use every scheme. The
 mutation guard applies: anything but GET needs --yes.`,
 		Example: `  xcli api GET /2/users/me -q user.fields=created_at
   xcli api POST /2/tweets --set text="hello" --dry-run`,
+		Annotations: map[string]string{app.PreviewAnnotation: "true"},
 		Args: func(c *cobra.Command, args []string) error {
 			if len(args) != 2 {
 				return xerr.Usagef("api needs METHOD and path, e.g. xcli api GET /2/users/me")
@@ -77,6 +78,9 @@ mutation guard applies: anything but GET needs --yes.`,
 				if output == "-" {
 					req.Sink = a.Out
 				} else {
+					if a.Previewing() {
+						return app.PreviewRefusal("writes an --output file")
+					}
 					f, err := os.OpenFile(output, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 					if err != nil {
 						return xerr.Usagef("cannot write %s: %v", output, err)

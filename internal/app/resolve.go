@@ -108,7 +108,7 @@ func (a *App) meKey() string {
 // user id. Handles are cached for HandleTTL. In a dry run nothing is looked
 // up: see localUserID.
 func (a *App) UserID(ctx context.Context, ref string) (string, error) {
-	if a.Opts.DryRun {
+	if a.dryRun() {
 		return a.localUserID(ref)
 	}
 	ref = strings.TrimSpace(ref)

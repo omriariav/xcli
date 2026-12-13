@@ -31,6 +31,17 @@ func reservedTopLevel() map[string]string {
 	return m
 }
 
+// markCuratedPreviewable marks c and its subcommands previewable: curated
+// commands reach the API only through App.Call, App.Paginate and App.Send,
+// so a preview prints their requests. A curated command that also changes
+// local data sets app.PreviewAnnotation to "false" itself.
+func markCuratedPreviewable(c *cobra.Command) {
+	markPreviewable(c)
+	for _, sub := range c.Commands() {
+		markCuratedPreviewable(sub)
+	}
+}
+
 // addCurated builds the curated commands and adds them to root. A curated
 // name or alias that equals a generated group, a built-in or another
 // curated command is a programming error: it panics at startup (and a
@@ -50,6 +61,7 @@ func addCurated(root *cobra.Command, a *app.App) int {
 			if c.GroupID == "" {
 				c.GroupID = groupCurated
 			}
+			markCuratedPreviewable(c)
 			root.AddCommand(c)
 			n++
 		}

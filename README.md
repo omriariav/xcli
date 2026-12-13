@@ -11,7 +11,7 @@ An unofficial command-line client for the X API v2. Every operation in X's publi
 go install github.com/omriariav/xcli/cmd/xcli@latest
 ```
 
-Pin a release with `@v0.1.0`. A `go install` build reports `commit: unknown` in `xcli version`; only `make build` and `make install` stamp the commit and build date.
+Pin a release with `@v0.1.1`. A `go install` build reports `commit: unknown` in `xcli version`; only `make build` and `make install` stamp the commit and build date.
 
 From a checkout (Go 1.26 or later):
 
@@ -110,6 +110,24 @@ xcli like https://x.com/jack/status/20 --dry-run   # preview, exit 0
 xcli like https://x.com/jack/status/20 --yes       # sent
 ```
 
+### xcli preview
+
+`xcli preview <command> [args...]` prints exactly what the command prints with `--dry-run`, and exits 0. It never sends a request and never writes credentials, state or files. It refuses `--yes` and `--dry-run=false` (exit 2), and it refuses commands that have no request to preview: `auth`, `spec`, `ops`, `describe`, `completion` and `preview` itself. The guarantee is enforced rather than promised: preview mode is forced after the flags are parsed, and the request client (including streams), the credential store, the state file and `--output` file writes all refuse to send or write while it runs, and the HTTP client used for spec downloads and OAuth token exchanges refuses every request. Ids that would need a lookup (`@handle`, `me`) stay as placeholders such as `{id of @xdevelopers}`, with a warning.
+
+```bash
+xcli preview post "hello"
+xcli preview follow @xdevelopers
+xcli preview call createPosts --set text=hi
+```
+
+**For agent harnesses.** Harnesses pre-approve shell commands by prefix, but `--yes` and `--dry-run=false` can appear anywhere on a command line, so no prefix rule on a write command separates a preview from a send. `xcli preview` is a prefix that is safe to pre-approve. Pre-approve the read commands you need and `xcli preview`, never a blanket `xcli` rule, and let every write go through the harness's own approval. In Claude Code:
+
+```json
+{ "permissions": { "allow": ["Bash(xcli preview:*)", "Bash(xcli read:*)", "Bash(xcli search:*)"] } }
+```
+
+A prefix rule is not a security boundary: it does nothing if the user allows `xcli` broadly, and a read command you allow still spends API credit.
+
 ## Finding and calling any endpoint
 
 ```bash
@@ -162,6 +180,7 @@ Read commands print markdown by default and the raw payload with `--json`. Write
 | `whoami` | The authenticated user; refreshes the cached identity |
 | `likes` | Posts a user liked (default: you) |
 | `bookmarks` | Your bookmarks; `--new` shows only what is new since the last `--new` run, `--folder` lists a folder |
+| `preview <command>` | Print what a command would send (its `--dry-run` output); never sends or writes anything |
 | `like`, `unlike` | Like or unlike a post |
 | `repost`, `unrepost` | Repost or undo |
 | `bookmark`, `unbookmark` | Bookmark or remove (OAuth 2.0 only) |

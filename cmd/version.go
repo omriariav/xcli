@@ -51,9 +51,10 @@ func versionString() string {
 
 func newVersionCommand(a *app.App) *cobra.Command {
 	return &cobra.Command{
-		Use:   "version",
-		Short: "Print version information",
-		Args:  noArgs,
+		Use:         "version",
+		Short:       "Print version information",
+		Args:        noArgs,
+		Annotations: map[string]string{app.PreviewAnnotation: "true"},
 		RunE: func(c *cobra.Command, _ []string) error {
 			if a.Opts.JSON {
 				return printer.JSON(a.Out, map[string]string{
