@@ -69,6 +69,7 @@ func Commands(a *app.App) []*cobra.Command {
 		newWhoami(a),
 		newBookmarks(a),
 		newLikes(a),
+		newBalance(a),
 	}
 }
 

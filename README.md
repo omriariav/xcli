@@ -143,19 +143,22 @@ It fails open because an `xcli` older than v0.1.2 exits 2 for the unknown `guard
 - an `xcli` command that sends with `--yes`, anywhere on the line, also after `--`;
 - `xcli` commands that change local things without `--yes`: `--output FILE` (not `-`), `auth setup`, `auth login`, `auth bearer`, `auth logout`, and `spec update`;
 - lines where a write cannot be ruled out: text run as code that is built at run time, or an `xcli` command word or flag that comes from an expansion.
+- a shell found among any other command's arguments (`caffeinate -i sh -c '...'`, `docker exec c sh -c '...'`), an argument that is itself an `xcli` command line, glob or bracket command names that can match `xcli` (`./[x]cli`, `bin/xc*`), `parallel` templates, and git forms that run a program (`git -c alias.x='!...'`, `rebase --exec`, `bisect run`, `submodule foreach`).
 
-**What it stays silent about:** the read-only commands, whatever their arguments (`read`, `timeline`, `mentions`, `likes`, `search`, `user`, `whoami`, `bookmarks`, `count`, `ops`, `describe`, `version`, `help`, `completion`, `guard`, `dm list`, `auth status`, `auth check`, `auth scopes`, `spec version`, `spec diff`; the list is `guard.ReadOnlyCommands`), `xcli preview`, and commands that only mention `xcli`, including runners whose inner command is static and harmless (`bash -c 'cd .../xcli && make test'`). Two caches are written silently by reads and are not asked about: the `bookmarks --new` baseline and the cached identity and handle lookups in `state.json`.
+**What it stays silent about:** the read-only commands, whatever their arguments (`read`, `timeline`, `mentions`, `likes`, `search`, `user`, `whoami`, `bookmarks`, `balance`, `count`, `ops`, `describe`, `version`, `help`, `completion`, `guard`, `dm list`, `auth status`, `auth check`, `auth scopes`, `spec version`, `spec diff`; the list is `guard.ReadOnlyCommands`), `xcli preview`, and commands that only mention `xcli`, including runners whose inner command is static and harmless (`bash -c 'cd .../xcli && make test'`) and a fixed list of print, search, file and commit tools (`echo`, `grep`, `cat`, `git commit`, and others; see `guard.QuietCommands`) when `xcli` only appears in their text. Two caches are written silently by reads and are not asked about: the `bookmarks --new` baseline and the cached identity and handle lookups in `state.json`.
 
 **What the guard does not catch.** It reads the command line only, and a shell command line can build any command at run time. It misses:
 
 - an alias, function or variable defined in an earlier tool call;
-- a script, Makefile target, npm script, git alias or cron job that runs `xcli`;
+- scripts, Makefile targets, npm scripts, git aliases in config, and cron jobs that run `xcli`;
 - a renamed or linked binary;
-- a name built entirely at run time, with no "xcli" text or fitting literal pieces (`$CMD`, `$(printf '\x78cli')`);
-- a shell, interpreter or runner that is not on its list and runs commands from its arguments or config (sed's `e`, `vim -c`, make, editors, launchctl);
-- a few shell constructs its lexer does not parse, which mostly end as "could not parse" and ask.
+- a name built entirely at run time, with no "xcli" text;
+- code fed to a shell or interpreter from a file or a download;
+- exec features of quiet-list tools, such as sed's `e`;
+- programs set through environment variables or config, such as `PAGER` or `GIT_SSH_COMMAND`;
+- a few shell constructs its lexer does not parse, which mostly end in asking.
 
-It is a tripwire for the ordinary case and for careless or naively injected commands, not a sandbox, and a prefix rule is still not a security boundary: it does nothing if the user allows `xcli` broadly and has no hook. How the hook behaves in bypass-permissions mode is not documented by Claude Code and was not tested. In dontAsk mode an "ask" becomes a denial.
+It is a tripwire for the ordinary case and for careless or naively injected commands, not a sandbox. It went through three rounds of independent attack before release, each of which found and closed bypasses, which is a reason not to treat it as complete. A prefix rule is still not a security boundary: it does nothing if the user allows `xcli` broadly and has no hook. How the hook behaves in bypass-permissions mode is not documented by Claude Code and was not tested. In dontAsk mode an "ask" becomes a denial.
 
 ## Finding and calling any endpoint
 
@@ -205,6 +208,7 @@ Read commands print markdown by default and the raw payload with `--json`. Write
 | `search <query>` | Recent posts, or the full archive with `--archive`; `--since`, `--until`, `--sort` |
 | `timeline` | Your home timeline, or a user's posts with `--user` |
 | `mentions` | Posts that mention you |
+| `balance` | API credit balance in USD: prepaid and free parts, each free grant with its expiry (`--json` for the raw payload) |
 | `user <ref>` | Profile card |
 | `whoami` | The authenticated user; refreshes the cached identity |
 | `likes` | Posts a user liked (default: you) |
@@ -231,6 +235,8 @@ xcli read https://x.com/jack/status/20
 xcli search "from:jack -is:retweet" --limit 10
 xcli timeline --user @jack --exclude replies,retweets
 xcli bookmarks --new --peek
+xcli balance
+xcli preview balance
 xcli dm send @jack "hello" --dry-run
 ```
 
@@ -283,7 +289,7 @@ An error, captured from the binary with no credentials configured:
 
 ## Cost
 
-X bills reads per resource: about $0.005 per post and $0.010 per user read at the time of writing. Check X's current pricing. Curated commands therefore default to small limits (`--limit` 10 or 20), never fetch more pages than the limit needs, and request only the fields they render. Generated commands fetch one page unless you pass `--all` or `--limit`.
+X bills reads per resource from a prepaid credit balance. Prices vary by endpoint and are not in the spec. Measured on 2026-12-13: reading 99 bookmarked posts cost $0.10, and looking up 14 users about $0.04. Run `xcli balance` before and after a large read. Curated commands therefore default to small limits (`--limit` 10 or 20), never fetch more pages than the limit needs, and request only the fields they render. Generated commands fetch one page unless you pass `--all` or `--limit`.
 
 ## Keeping the spec current
 

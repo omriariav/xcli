@@ -25,9 +25,12 @@
 //  2. A simple command runs xcli when its command word, after quote
 //     decoding, has the base name xcli (any case), also after the wrappers
 //     command, builtin, exec, env, nohup, time, timeout, nice, stdbuf,
-//     noglob, sudo, busybox and toybox. A command word with an expansion or
-//     glob whose literal pieces (three characters or more) still fit "xcli"
-//     (x${z}cli, xcl$I, ${X}cli) may be xcli: ask when it passes --yes.
+//     noglob, sudo, busybox and toybox. A command word with a glob or bracket
+//     expression whose base-name pattern matches "xcli" (./[x]cli, bin/xc*,
+//     ./x*) is treated as xcli, and asks for any command that is not
+//     read-only. A command word with a run-time expansion whose literal
+//     pieces (three characters or more) still fit "xcli" (x${z}cli, xcl$I,
+//     ${X}cli) may be xcli: ask when it passes --yes or an expansion.
 //  3. An xcli command asks (naming the effect) when any argument, before or
 //     after "--" (pflag takes "--" as the value of a flag that wants one),
 //     is --yes or --yes=V with V not false as pflag parses booleans; when it
@@ -47,9 +50,19 @@
 //     built at run time, and a line the lexer cannot parse. Runners given
 //     static text are classified like the line itself: sh -c 'TEXT', eval
 //     TEXT, env -S TEXT, su/runuser/script/flock -c TEXT, ssh HOST TEXT,
-//     watch TEXT, and the argv of xargs, find -exec, parallel, flock and
-//     watch -x. Any other command whose arguments contain an xcli write
-//     (caffeinate xcli post hi --yes) asks too.
+//     watch TEXT, parallel TEMPLATE (arguments added), alias NAME=TEXT, and
+//     the argv of xargs, find -exec, flock and watch -x. Interpreter
+//     one-liners ask only when the code can run a command (system,
+//     subprocess, popen, exec, spawn, backticks, os., ...) and mentions
+//     xcli. Any other command not in QuietCommands may run its arguments
+//     (caffeinate, arch, docker exec, op run --, npx, ...): a shell among
+//     them with -c TEXT has TEXT classified, any argument that mentions xcli
+//     and contains whitespace is classified as a command line, and an
+//     argument that is xcli followed by a write asks. Quiet commands have
+//     only their program-valued options classified (git -c/--exec, git
+//     bisect run, git submodule foreach, man -P, bat --pager, rg --pre,
+//     sort --compress-program). Programs set through environment variables
+//     (PAGER, GIT_SSH_COMMAND, ...) or config files are not followed.
 //  5. Everything else: no opinion. A line that does not mention xcli (any
 //     case, after decoding quotes and escapes) and has no command name that
 //     may be xcli never gets one.
@@ -97,6 +110,7 @@ type classifier struct {
 	findings []finding
 	depth    int
 	mentions bool // a decoded word contains "xcli", or a command name may spell it
+	tail     int  // >0 while classifying a template that gets arguments at run time
 }
 
 func (c *classifier) add(f finding) {
@@ -879,7 +893,7 @@ func isXcli(w word) bool { return strings.EqualFold(base(w.text), "xcli") }
 // order (x${z}cli, xcl$I, ${X}cli).
 // A name that is nothing but an expansion ($CMD) does not count.
 func mayBeXcli(w word) bool {
-	if !w.expanded && !w.glob {
+	if !w.expanded {
 		return false
 	}
 	s := strings.ToLower(w.shape)
@@ -904,6 +918,21 @@ func mayBeXcli(w word) bool {
 		pos += i + len(p)
 	}
 	return strings.HasSuffix(target, last) && len(target)-len(last) >= pos
+}
+
+// globMayBeXcli reports whether a command name with glob characters (and
+// no expansion) could match xcli: the pattern of its base name is matched
+// against "xcli", ignoring case (./[x]cli, bin/xc*, ./x*i, ./x*).
+func globMayBeXcli(w word) bool {
+	if !w.glob || w.expanded {
+		return false
+	}
+	pat := w.pattern
+	if i := strings.LastIndexByte(pat, '/'); i >= 0 {
+		pat = pat[i+1:]
+	}
+	ok, err := path.Match(strings.ToLower(pat), "xcli")
+	return ok && err == nil
 }
 
 // wrappers maps a transparent wrapper to its flags that take a value.
@@ -1025,8 +1054,18 @@ func (c *classifier) simple(args []word, tailUnknown bool) {
 		return
 	}
 	cmd, rest := args[i], args[i+1:]
+	tailUnknown = tailUnknown || c.tail > 0
 	if isXcli(cmd) {
 		c.add(analyzeXcli(rest, "", tailUnknown))
+		return
+	}
+	if globMayBeXcli(cmd) {
+		c.mentions = true
+		if f := analyzeXcli(rest, "", tailUnknown); f.kind != 0 {
+			c.add(f)
+		} else if !exemptXcli(rest) {
+			c.add(finding{kindUncertain, "This command's name is a glob that may match xcli, so it may run an xcli command that changes data; check it before approving."})
+		}
 		return
 	}
 	if mayBeXcli(cmd) {
@@ -1048,10 +1087,34 @@ func (c *classifier) simple(args []word, tailUnknown bool) {
 		return
 	}
 	if quiet[name] {
+		c.quietPrograms(name, rest)
 		return
 	}
-	// Any other command that has an xcli write among its arguments
-	// (caffeinate, unbuffer, go run ./cmd/xcli, ...).
+	// Any other command may run its arguments (caffeinate, arch, docker
+	// exec, op run --, npx, ...): (a) a shell among them with a -c text has
+	// that text classified; (b) an argument that mentions xcli and has
+	// whitespace is classified as a command line.
+	for j, a := range rest {
+		if a.expanded {
+			continue
+		}
+		if shells[strings.ToLower(base(a.text))] {
+			if code, ok := dashC(rest[j+1:]); ok {
+				c.nested(code, "runs text as code with "+strings.ToLower(base(a.text))+" -c")
+				return
+			}
+		}
+	}
+	for _, a := range rest {
+		if !a.expanded && strings.ContainsAny(a.text, " \t\n") && strings.Contains(strings.ToLower(a.text), "xcli") {
+			sub := &classifier{depth: c.depth, tail: c.tail}
+			_ = sub.run(a.text)
+			for _, f := range sub.findings {
+				c.add(f)
+			}
+		}
+	}
+	// An argument that is xcli itself, followed by a write.
 	for j, a := range rest {
 		if isXcli(a) {
 			if f := analyzeXcli(rest[j+1:], name, false); f.kind == kindWrite {
@@ -1062,13 +1125,99 @@ func (c *classifier) simple(args []word, tailUnknown bool) {
 	}
 }
 
+// programFlags are the options of quiet commands whose value is a command
+// line the command runs (git rebase --exec, man -P, rg --pre); git -c takes
+// KEY=VALUE, and an alias value starts with "!".
+var programFlags = map[string]map[string]bool{
+	"git":  {"-c": true, "--exec": true, "-x": true, "--extcmd": true},
+	"man":  {"-P": true, "--pager": true, "-H": true, "--html": true},
+	"bat":  {"--pager": true},
+	"rg":   {"--pre": true},
+	"sort": {"--compress-program": true},
+}
+
+// quietPrograms classifies the few arguments of quiet commands that are a
+// program to run rather than data: the values of programFlags, git bisect
+// run ARGV and git submodule foreach TEXT. Values built at run time are
+// left alone, so git -c user.name=$NAME stays silent.
+func (c *classifier) quietPrograms(name string, rest []word) {
+	flags := programFlags[name]
+	for j := 0; j < len(rest); j++ {
+		a := rest[j]
+		if a.expanded {
+			continue
+		}
+		t := a.text
+		if name == "git" {
+			switch t {
+			case "run":
+				if j > 0 && rest[j-1].text == "bisect" {
+					c.simple(rest[j+1:], false)
+					return
+				}
+			case "foreach":
+				if j > 0 && rest[j-1].text == "submodule" {
+					k := j + 1
+					for k < len(rest) && strings.HasPrefix(rest[k].text, "-") {
+						k++
+					}
+					c.nested(rest[k:], "runs text as code with git submodule foreach")
+					return
+				}
+			}
+		}
+		var val string
+		switch {
+		case flags[t] && j+1 < len(rest):
+			j++
+			if rest[j].expanded {
+				continue
+			}
+			val = rest[j].text
+		case strings.HasPrefix(t, "--") && strings.Contains(t, "=") && flags[t[:strings.IndexByte(t, '=')]]:
+			val = t[strings.IndexByte(t, '=')+1:]
+		default:
+			continue
+		}
+		if name == "git" && t == "-c" {
+			k := strings.IndexByte(val, '=')
+			if k < 0 {
+				continue
+			}
+			val = strings.TrimPrefix(strings.TrimSpace(val[k+1:]), "!")
+		}
+		if strings.Contains(strings.ToLower(val), "xcli") {
+			c.nested([]word{{text: val}}, "runs a program given to "+name)
+		}
+	}
+}
+
 // quiet commands only print or search text; an "xcli" argument to them is
 // data.
-var quiet = map[string]bool{
-	"echo": true, "printf": true, "man": true, "which": true, "type": true, "whatis": true, "apropos": true,
-	"grep": true, "egrep": true, "fgrep": true, "rg": true, "ag": true, "ack": true, "git": true,
-	"less": true, "more": true, "cat": true, "head": true, "tail": true, "tldr": true, "info": true,
-	"ls": true, "cd": true, "file": true, "stat": true, "wc": true, "brew": true, "gh": true,
+var quiet = func() map[string]bool {
+	m := map[string]bool{}
+	for _, n := range QuietCommands {
+		m[n] = true
+	}
+	return m
+}()
+
+// QuietCommands only print, search, transform or transmit text, or are
+// commit, PR and issue tools; an "xcli" in their arguments is data, except
+// for the program-valued options in programFlags. (Not open: open -a APP
+// --args runs a program with arguments.) (sed's
+// e command and curl/wget fetching a script to pipe into a shell are among
+// the documented gaps; the pipe into the shell itself asks.)
+var QuietCommands = []string{
+	"echo", "printf", "print", "cat", "tee", "head", "tail", "less", "more", "bat",
+	"grep", "egrep", "fgrep", "rg", "ag", "ack", "sed", "jq", "yq", "sort", "uniq", "cut", "tr",
+	"wc", "column", "diff", "cmp", "comm", "fold", "fmt", "nl", "rev", "base64", "xxd", "od",
+	"ls", "cd", "pwd", "file", "stat", "du", "df", "tree", "realpath", "readlink", "basename", "dirname",
+	"mkdir", "touch", "cp", "mv", "ln", "rm", "chmod",
+	"man", "info", "tldr", "which", "whereis", "type", "whatis", "apropos", "test", "[", "[[",
+	"export", "declare", "local", "readonly", "typeset", "unset", "read", "true", "false", ":",
+	"git", "gh", "glab", "hub", "tea", "jira", "linear", "bkt",
+	"curl", "wget", "http", "https", "pbcopy", "pbpaste", "say", "code", "brew",
 }
 
 func runner(what string) finding {
@@ -1138,6 +1287,13 @@ func (c *classifier) runner(name string, args []word, tailUnknown bool) bool {
 		c.nested(args, "runs text as code with eval")
 	case "source", ".":
 		c.add(runner("runs a script with " + name))
+	case "alias":
+		// alias NAME='xcli post … --yes' defines a later write: classify it.
+		for _, a := range args {
+			if k := strings.IndexByte(a.text, '='); k > 0 {
+				c.nested([]word{{text: a.text[k+1:], expanded: a.expanded}}, "defines an alias")
+			}
+		}
 	case "tmux", "screen", "at", "batch":
 		c.add(runner("runs commands through " + name))
 	case "ssh":
@@ -1169,7 +1325,11 @@ func (c *classifier) runner(name string, args []word, tailUnknown bool) bool {
 			}
 		}
 		if len(inner) > 0 {
-			c.simple(inner, true)
+			// The template (one quoted string or words) runs through a
+			// shell, with the arguments added or substituted for {}.
+			c.tail++
+			c.nested(inner, "runs commands with parallel")
+			c.tail--
 		}
 	case "find":
 		for j := 0; j < len(args); j++ {
@@ -1189,7 +1349,7 @@ func (c *classifier) runner(name string, args []word, tailUnknown bool) bool {
 		}
 	case "su", "runuser", "script":
 		for j, a := range args {
-			if a.text == "-c" || a.text == "--command" || a.text == "--session-command" {
+			if isCFlag(a.text) || a.text == "--command" || a.text == "--session-command" {
 				if j+1 < len(args) {
 					c.nested(args[j+1:j+2], "runs text as code with "+name+" -c")
 				} else {
@@ -1205,13 +1365,13 @@ func (c *classifier) runner(name string, args []word, tailUnknown bool) bool {
 	case "flock":
 		i := skipOptions(args, set("-w", "--timeout", "-E", "--conflict-exit-code"))
 		for j, a := range args[:min(i, len(args))] {
-			if a.text == "-c" || a.text == "--command" {
+			if isCFlag(a.text) || a.text == "--command" {
 				c.nested(args[j+1:min(j+2, len(args))], "runs text as code with flock -c")
 				return true
 			}
 		}
 		if i+1 < len(args) {
-			if args[i+1].text == "-c" || args[i+1].text == "--command" {
+			if isCFlag(args[i+1].text) || args[i+1].text == "--command" {
 				c.nested(args[i+2:min(i+3, len(args))], "runs text as code with flock -c")
 			} else {
 				c.simple(args[i+1:], tailUnknown)
@@ -1233,7 +1393,9 @@ func (c *classifier) runner(name string, args []word, tailUnknown bool) bool {
 			code, stdin := interpMode(args)
 			switch {
 			case code:
-				c.add(runner("runs a " + canon + " one-liner"))
+				if interpMayRunXcli(args) {
+					c.add(runner("runs a " + canon + " one-liner that can run commands"))
+				}
 			case stdin:
 				c.add(runner("feeds code to " + canon + " on stdin"))
 			}
@@ -1242,6 +1404,41 @@ func (c *classifier) runner(name string, args []word, tailUnknown bool) bool {
 		return false
 	}
 	return true
+}
+
+// isCFlag: a short option cluster that contains c (-c, -lc, -qc).
+func isCFlag(t string) bool {
+	return len(t) > 1 && t[0] == '-' && t[1] != '-' && strings.ContainsRune(t[1:], 'c')
+}
+
+// dashC finds a -c option (any cluster) before the first operand and
+// returns the code argument after it (nil if missing). ok is false when
+// there is no -c.
+func dashC(args []word) (code []word, ok bool) {
+	for i := 0; i < len(args); i++ {
+		t := args[i].text
+		if args[i].expanded || len(t) < 2 || (t[0] != '-' && t[0] != '+') || t == "--" {
+			return nil, false
+		}
+		if !isCFlag(t) {
+			if strings.HasPrefix(t, "--rcfile") || strings.HasPrefix(t, "--init-file") || (t[0] != '+' && !strings.HasPrefix(t, "--") && strings.ContainsAny(t[1:], "oO")) {
+				i++
+			}
+			continue
+		}
+		j := i + 1
+		for j < len(args) && len(args[j].text) > 1 && args[j].text[0] == '-' && !args[j].expanded {
+			j++
+			if args[j-1].text == "--" {
+				break
+			}
+		}
+		if j >= len(args) {
+			return nil, true
+		}
+		return args[j : j+1], true
+	}
+	return nil, false
 }
 
 // shell classifies sh/bash/... : a literal -c string is classified; a
@@ -1268,21 +1465,13 @@ func (c *classifier) shell(name string, args []word, tailUnknown bool) {
 				i++
 			}
 		case len(t) > 1 && (t[0] == '-' || t[0] == '+'):
-			if t[0] == '-' && strings.ContainsRune(t[1:], 'c') {
-				// The first operand after the options is the code.
-				j := i + 1
-				for j < len(args) && len(args[j].text) > 1 && args[j].text[0] == '-' && !args[j].expanded {
-					if args[j].text == "--" {
-						j++
-						break
-					}
-					j++
-				}
-				if j >= len(args) {
+			if isCFlag(t) {
+				code, _ := dashC(args[i:])
+				if code == nil {
 					c.add(runner("runs text as code with " + name + " -c"))
 					return
 				}
-				c.nested(args[j:j+1], "runs text as code with "+name+" -c")
+				c.nested(code, "runs text as code with "+name+" -c")
 				if tailUnknown {
 					c.add(runner("runs text as code with " + name + " -c and arguments added at run time"))
 				}
@@ -1298,6 +1487,30 @@ func (c *classifier) shell(name string, args []word, tailUnknown bool) {
 	if !tailUnknown {
 		c.add(runner("feeds a script to " + name + " on stdin"))
 	}
+}
+
+var execTokens = []string{"system", "subprocess", "popen", "exec", "spawn", "`", "os.", "child_process", "qx", "%x", "pty", "do shell script", "command(", "shell"}
+
+// interpMayRunXcli: a one-liner asks only when its arguments contain
+// something that can run a command and something that mentions xcli (or
+// come from an expansion).
+func interpMayRunXcli(args []word) bool {
+	canRun, mentions := false, false
+	for _, a := range args {
+		t := strings.ToLower(a.text)
+		if a.expanded {
+			return true
+		}
+		for _, tok := range execTokens {
+			if strings.Contains(t, tok) {
+				canRun = true
+			}
+		}
+		if strings.Contains(t, "xcli") {
+			mentions = true
+		}
+	}
+	return canRun && mentions
 }
 
 func interpMode(args []word) (code, stdin bool) {
@@ -1332,7 +1545,7 @@ func interpMode(args []word) (code, stdin bool) {
 // arguments; an invocation of one is never asked about. A cmd test ties
 // this list to the real command tree.
 var ReadOnlyCommands = []string{
-	"read", "timeline", "mentions", "likes", "search", "user", "whoami", "bookmarks", "count",
+	"read", "timeline", "mentions", "likes", "search", "user", "whoami", "bookmarks", "balance", "count",
 	"ops", "describe", "version", "help", "completion", "guard",
 	"dm list", "auth status", "auth check", "auth scopes", "spec version", "spec diff",
 }
@@ -1542,6 +1755,42 @@ func analyzeXcli(args []word, via string, tailUnknown bool) finding {
 		return finding{kindUncertain, fmt.Sprintf("`%s …` gets more arguments at run time (xargs, find -exec, parallel) that may include --yes, so it may %s; approve only if you know what they are.", desc, effect(path))}
 	}
 	return finding{}
+}
+
+// exemptXcli reports whether an xcli invocation with these arguments is
+// preview or a read-only command named literally, with no expansion before
+// the command word.
+func exemptXcli(args []word) bool {
+	var pos []word
+	skip := false
+	for _, a := range args {
+		if len(pos) == 2 {
+			break
+		}
+		if (a.expanded || a.brace || globCouldBeFlag(a)) && len(pos) == 0 {
+			return false
+		}
+		if skip {
+			skip = false
+			continue
+		}
+		if !a.expanded && len(a.text) > 1 && a.text[0] == '-' {
+			for _, f := range GlobalValueFlags {
+				if len(pos) == 0 && a.text == "--"+f {
+					skip = true
+				}
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) == 0 || pos[0].expanded {
+		return false
+	}
+	if pos[0].text == "preview" || readOnly[pos[0].text] {
+		return true
+	}
+	return len(pos) > 1 && !pos[1].expanded && readOnly[pos[0].text+" "+pos[1].text]
 }
 
 func writeFinding(via, desc, yes, eff string) finding {

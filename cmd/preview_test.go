@@ -307,7 +307,7 @@ func curatedPreviewArgs(e *previewEnv) map[string][]string {
 	thread := e.file("leaf.txt", []byte("one\n---\ntwo\n"))
 	m := map[string][]string{
 		"read": {"555"}, "timeline": nil, "mentions": nil, "likes": nil, "search": {"golang"},
-		"user": {"@x"}, "whoami": nil, "bookmarks": {"--new"},
+		"user": {"@x"}, "whoami": nil, "bookmarks": {"--new"}, "balance": nil,
 		"dm": nil, "dm send": {"@x", "hi"}, "dm list": {"--with", "@x"},
 		"post": {"hi"}, "thread": {"--from-file", thread}, "count": {"hi"}, "delete": {"555"}, "upload": {img},
 		"call": {"getUsersMe"}, "api": {"GET", "/2/users/me"}, "version": nil, "help": nil,
