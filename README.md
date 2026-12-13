@@ -11,7 +11,7 @@ An unofficial command-line client for the X API v2. Every operation in X's publi
 go install github.com/omriariav/xcli/cmd/xcli@latest
 ```
 
-Pin a release with `@v0.1.2`. A `go install` build reports `commit: unknown` in `xcli version`; only `make build` and `make install` stamp the commit and build date.
+Pin a release with `@v0.1.3`. A `go install` build reports `commit: unknown` in `xcli version`; only `make build` and `make install` stamp the commit and build date.
 
 From a checkout (Go 1.26 or later):
 
@@ -158,7 +158,7 @@ It fails open because an `xcli` older than v0.1.2 exits 2 for the unknown `guard
 - programs set through environment variables or config, such as `PAGER` or `GIT_SSH_COMMAND`;
 - a few shell constructs its lexer does not parse, which mostly end in asking.
 
-It is a tripwire for the ordinary case and for careless or naively injected commands, not a sandbox. It went through three rounds of independent attack before release, each of which found and closed bypasses, which is a reason not to treat it as complete. A prefix rule is still not a security boundary: it does nothing if the user allows `xcli` broadly and has no hook. How the hook behaves in bypass-permissions mode is not documented by Claude Code and was not tested. In dontAsk mode an "ask" becomes a denial.
+It is a tripwire for the ordinary case and for careless or naively injected commands, not a sandbox. It went through three rounds of independent attack before release, each of which found and closed bypasses, which is a reason not to treat it as complete. A prefix rule is still not a security boundary: it does nothing if the user allows `xcli` broadly and has no hook. Verified on 2026-12-13: in a normal interactive Claude Code session the hook's "ask" shows a permission prompt with the guard's reason, also when an allow rule covers all of `xcli`; in headless runs (`claude -p`) the ask becomes a refusal. Not tested: bypass-permissions mode (the setting that skips permission prompts). Claude Code's documentation does not say what happens to a hook's "ask" there, so treat such sessions as unguarded. In dontAsk mode an "ask" becomes a denial.
 
 ## Finding and calling any endpoint
 
@@ -289,7 +289,7 @@ An error, captured from the binary with no credentials configured:
 
 ## Cost
 
-X bills reads per resource from a prepaid credit balance. Prices vary by endpoint and are not in the spec. Measured on 2026-12-13: reading 99 bookmarked posts cost $0.10, and looking up 14 users about $0.04. Run `xcli balance` before and after a large read. Curated commands therefore default to small limits (`--limit` 10 or 20), never fetch more pages than the limit needs, and request only the fields they render. Generated commands fetch one page unless you pass `--all` or `--limit`.
+X bills reads per resource from a prepaid credit balance. Prices vary by endpoint and are not in the spec. Measured on 2026-12-13: reading 99 bookmarked posts cost $0.10, and looking up 14 users about $0.04. Run `xcli balance` before and after a large read. Writes cost more than reads: on 2026-12-13 one post containing a link took the credit balance from $6.93 to $6.73, about $0.20, while `xcli balance` reads cost nothing. This is a single measurement; other writes (a post without a link, a reply, a like, a DM) were not measured. Check `xcli balance` before a thread or a batch of writes. Because reads are billed, curated commands default to small limits (`--limit` 10 or 20), never fetch more pages than the limit needs, and request only the fields they render. Generated commands fetch one page unless you pass `--all` or `--limit`.
 
 ## Keeping the spec current
 
