@@ -3,7 +3,7 @@ PKG := ./cmd/xcli
 BUILD_DIR := ./bin
 
 # Version info
-VERSION ?= 0.1.3
+VERSION ?= 0.1.4
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 BUILD_DATE := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 LDFLAGS := -ldflags "-X github.com/omriariav/xcli/cmd.Version=$(VERSION) \

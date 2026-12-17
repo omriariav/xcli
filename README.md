@@ -11,7 +11,7 @@ An unofficial command-line client for the X API v2. Every operation in X's publi
 go install github.com/omriariav/xcli/cmd/xcli@latest
 ```
 
-Pin a release with `@v0.1.3`. A `go install` build reports `commit: unknown` in `xcli version`; only `make build` and `make install` stamp the commit and build date.
+Pin a release with `@v0.1.4`. A `go install` build reports `commit: unknown` in `xcli version`; only `make build` and `make install` stamp the commit and build date.
 
 From a checkout (Go 1.26 or later):
 
