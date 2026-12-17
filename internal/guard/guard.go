@@ -11,7 +11,11 @@
 // variable defined in an earlier tool call; a script file, Makefile, npm
 // script, git alias or other program that runs xcli itself; a renamed or
 // linked copy of the binary; a name built entirely at run time ($CMD, or
-// $(printf ...)) on a line without the text "xcli".
+// $(printf ...)) on a line without the text "xcli"; interpreter code (a
+// one-liner or a here-document) that builds the name at run time, from
+// pieces, escapes or the working directory (cd .../xcli && python3 - with
+// os.path.basename(os.getcwd())), or that loads a module or script file
+// that runs xcli.
 //
 // Rules, applied to each simple command of the line:
 //
@@ -19,9 +23,13 @@
 //     its escapes decoded), backslash escapes, comments, line continuations,
 //     the separators ; && || | |& & and newlines, redirections,
 //     here-documents (their bodies are data; an unquoted body's $(..) and
-//     `..` still run and are checked), and nested commands in $(..), `..`,
-//     <(..), >(..), ( .. ), { ..; } and the bodies of if/for/while/until/
-//     case. Leading VAR=value assignments are skipped.
+//     `..` still run and are checked; a body ends where bash and zsh end
+//     it: "EOF\r" is not "EOF", and an unquoted body's backslash-newline
+//     joins lines first), and nested commands in $(..), `..`, <(..), >(..),
+//     ( .. ), { ..; } and the bodies of if/for/while/until/case. A
+//     here-document opened inside $(..) or <(..) with its body after it
+//     does not parse (bash reads the body, zsh runs those lines). Leading
+//     VAR=value assignments are skipped.
 //  2. A simple command runs xcli when its command word, after quote
 //     decoding, has the base name xcli (any case), also after the wrappers
 //     command, builtin, exec, env, nohup, time, timeout, nice, stdbuf,
@@ -53,12 +61,34 @@
 //     watch TEXT, parallel TEMPLATE (arguments added), alias NAME=TEXT, and
 //     the argv of xargs, find -exec, flock and watch -x. Interpreter
 //     one-liners ask only when the code can run a command (system,
-//     subprocess, popen, exec, spawn, backticks, os., ...) and mentions
-//     xcli. Any other command not in QuietCommands may run its arguments
-//     (caffeinate, arch, docker exec, op run --, npx, ...): a shell among
-//     them with -c TEXT has TEXT classified, any argument that mentions xcli
-//     and contains whitespace is classified as a command line, and an
-//     argument that is xcli followed by a write asks. Quiet commands have
+//     subprocess, popen, exec, spawn, backticks except in Python, os.,
+//     eval, getattr, ...; execTokens, with pty, eval and compile as whole
+//     words) and mentions xcli. Interpreter code read from a here-document
+//     is classified the same way when that here-document is the command's
+//     only standard input (no pipe into it, no other <, <<<, <& or second
+//     <<, not on another fd) and its text is fixed (a quoted delimiter, or
+//     an unquoted one with no $ or ` in the body): silent when the code
+//     cannot run a command (execTokens; for a body also loading code:
+//     import, require, use, ..., where a Python import of only allowlisted
+//     standard-library modules, pythonSafeModules, does not count), else
+//     an ask when xcli may be named, in the body or anywhere on the line
+//     except the arguments of cd, pushd and git -C and "xcli" inside a
+//     directory component followed by more path (/code/xcli/internal/x.go;
+//     /code/xcli/xcli and ./xcli still name it). Code that may not read as
+//     it looks asks: a Python coding declaration on line 1 or 2 other
+//     than utf-8, a non-ASCII character outside harmlessRunes (it may
+//     NFKC-fold to an ASCII identifier), JavaScript \u escapes. Any other
+//     code on stdin (a pipe, a file, a here-string, an expanding
+//     here-document) asks. Which options give code or take a value is per
+//     interpreter (interpCodeFlags, interpValued: python -W ignore -, ruby
+//     -rjson -). Any other command not in QuietCommands may run its
+//     arguments (caffeinate, arch, docker exec, op run --, npx, uv run,
+//     ...): a shell among them with -c TEXT has TEXT classified, the first
+//     interpreter among them gets the interpreter rules (code on stdin only
+//     when the command has a stdin source, so brew install python is not
+//     code), any argument that mentions xcli and contains whitespace is
+//     classified as a command line, and an argument that is xcli followed
+//     by a write asks. Quiet commands have
 //     only their program-valued options classified (git -c/--exec, git
 //     bisect run, git submodule foreach, man -P, bat --pager, rg --pre,
 //     sort --compress-program). Programs set through environment variables
@@ -111,6 +141,19 @@ type classifier struct {
 	depth    int
 	mentions bool // a decoded word contains "xcli", or a command name may spell it
 	tail     int  // >0 while classifying a template that gets arguments at run time
+
+	// For code fed to an interpreter in a here-document (resolveBodies).
+	root   *lexer      // the lexer of the whole line
+	names  bool        // a decoded word may name xcli (namesXcli), not counting directory arguments
+	excl   [][2]int    // spans of the line's directory arguments (cd, pushd, git -C)
+	bodies []bodyCheck // here-documents fed to interpreters, checked once the line is read
+	io     *cmdIO      // standard input of the simple command being classified
+}
+
+// bodyCheck is an interpreter reading its code from a here-document.
+type bodyCheck struct {
+	canon string
+	body  *hereBody
 }
 
 func (c *classifier) add(f finding) {
@@ -132,6 +175,7 @@ func Classify(command string) (d Decision) {
 	}()
 	c := &classifier{}
 	err := c.run(command)
+	c.resolveBodies(command, false)
 	if !c.mentions && !mentionsXcli(command) {
 		return Decision{}
 	}
@@ -150,11 +194,52 @@ func Classify(command string) (d Decision) {
 }
 
 // quoteChars are removed before looking for the text "xcli", so quoting
-// inside the name (x""cli, x'c'li, xc\li) does not hide it.
+// inside the name (x""cli, x'c'li, xc\li) does not hide it. Line
+// continuations (backslash-newline) are removed before them.
 var quoteChars = strings.NewReplacer(`"`, "", `'`, "", `\`, "", "$", "")
 
 func mentionsXcli(s string) bool {
-	return strings.Contains(strings.ToLower(quoteChars.Replace(s)), "xcli")
+	return strings.Contains(strings.ToLower(quoteChars.Replace(strings.ReplaceAll(s, "\\\n", ""))), "xcli")
+}
+
+// namesXcli is mentionsXcli without the mentions that cannot name the
+// command: "xcli" inside a directory component, that is followed by "/"
+// and more path (/code/xcli/internal/x.go, plugins-xcli/README.md). A path
+// that ends in xcli (/code/xcli/xcli, ./xcli, bin/xcli, /code/xcli/) and
+// the bare word still count. Line continuations and quote characters are
+// removed first, as for mentionsXcli.
+func namesXcli(s string) bool {
+	s = strings.ToLower(quoteChars.Replace(strings.ReplaceAll(s, "\\\n", "")))
+	for i := 0; ; {
+		k := strings.Index(s[i:], "xcli")
+		if k < 0 {
+			return false
+		}
+		pos := i + k
+		if !inDirComponent(s, pos+len("xcli")) {
+			return true
+		}
+		i = pos + 1
+	}
+}
+
+// inDirComponent: the path component that continues at s[j] is followed by
+// "/" and then more path.
+func inDirComponent(s string, j int) bool {
+	for j < len(s) && s[j] != '/' && !pathDelim(s[j]) {
+		j++
+	}
+	if j >= len(s) || s[j] != '/' {
+		return false
+	}
+	for j < len(s) && s[j] == '/' {
+		j++
+	}
+	return j < len(s) && !pathDelim(s[j])
+}
+
+func pathDelim(ch byte) bool {
+	return ch <= ' ' || strings.IndexByte(";&|()<>,[]{}=:`!*?#~+", ch) >= 0
 }
 
 // run classifies a command line (also a nested one: a -c string, a remote
@@ -166,7 +251,106 @@ func (c *classifier) run(src string) error {
 		return errSyntax
 	}
 	l := &lexer{s: src, c: c}
+	if c.root == nil {
+		c.root = l
+	}
 	return (&parser{l: l}).list(false)
+}
+
+// opaqueCode: the interpreter may read the text as something else than it
+// looks, so exec tokens and names could be hidden in it: Python decodes a
+// source coding declaration (utf-7 can spell any ASCII) and NFKC-folds
+// non-ASCII identifiers (os.system in fullwidth letters); JavaScript
+// decodes \u escapes in identifiers.
+func opaqueCode(canon, text string) bool {
+	switch canon {
+	case "python", "pypy":
+		if m := pyCodingRe.FindStringSubmatch(text); m != nil {
+			switch strings.ToLower(m[1]) {
+			case "utf-8", "utf8", "utf_8":
+			default:
+				return true
+			}
+		}
+		for _, r := range text {
+			if r >= 0x80 && !harmlessRune(r) {
+				return true
+			}
+		}
+	case "node", "nodejs", "deno", "bun":
+		return strings.Contains(strings.ToLower(text), `\u`)
+	}
+	return false
+}
+
+// pyCodingRe is a PEP 263 coding declaration on line 1 or 2 (what Python
+// reads; "encoding=" elsewhere is not one), unless it names utf-8, which
+// is what the text already is.
+var pyCodingRe = regexp.MustCompile(`\A(?:[^\n]*\n)?[ \t\f]*#[^\n]*?coding[:=][ \t]*([-\w.]*)`)
+
+// harmlessRunes are non-ASCII ranges none of whose characters NFKC-fold to
+// an ASCII letter, digit or underscore, so they cannot spell a hidden
+// Python identifier: Latin-1 symbols and letters (not ª º ¹ ² ³ ¼ ½ ¾),
+// general punctuation (dashes, quotes, ellipsis), currency signs (not ₨),
+// arrows, mathematical operators, technical symbols, box drawing, block
+// elements, geometric shapes, miscellaneous symbols, dingbats (not the
+// circled digits), Hebrew letters and points, the emoji blocks, the
+// emoji variation selector and the keycap mark. Anything else may fold
+// (fullwidth forms, mathematical letters, superscripts, ligatures, ...).
+var harmlessRunes = [][2]rune{
+	{0x00A0, 0x00A9}, {0x00AB, 0x00B1}, {0x00B4, 0x00B8}, {0x00BB, 0x00BB}, {0x00BF, 0x00FF},
+	{0x0590, 0x05FF},
+	{0x2000, 0x206F},
+	{0x20A0, 0x20A7}, {0x20A9, 0x20CF}, {0x20E3, 0x20E3},
+	{0x2190, 0x21FF}, {0x2200, 0x22FF}, {0x2300, 0x23FF},
+	{0x2500, 0x25FF}, {0x2600, 0x26FF}, {0x2700, 0x2775}, {0x2794, 0x27BF},
+	{0x27F0, 0x27FF}, {0x2900, 0x297F}, {0x2B00, 0x2BFF},
+	{0xFE0F, 0xFE0F},
+	{0x1F300, 0x1F64F}, {0x1F680, 0x1F6FF}, {0x1F900, 0x1F9FF}, {0x1FA70, 0x1FAFF},
+}
+
+func harmlessRune(r rune) bool {
+	for _, rg := range harmlessRunes {
+		if r >= rg[0] && r <= rg[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveBodies classifies the code of each interpreter that reads a
+// here-document (collected while parsing, because a body follows the line
+// that uses it). src is the line the spans in c.excl refer to; assume
+// treats the line as naming xcli (for a line nested in an argument).
+//
+// The body's text must be fixed (knownText), else ask. Code that cannot run
+// a command (codeCanRun) is silent. Code that can asks when xcli may be
+// named: in the body, or anywhere else on the line except the arguments of
+// cd, pushd and git -C and directory components (namesXcli).
+func (c *classifier) resolveBodies(src string, assume bool) {
+	if len(c.bodies) == 0 {
+		return
+	}
+	named := assume || c.names
+	if !named {
+		masked := []byte(src)
+		for _, sp := range c.excl {
+			for k := sp[0]; k < sp[1] && k < len(masked); k++ {
+				masked[k] = ' '
+			}
+		}
+		named = namesXcli(string(masked))
+	}
+	for _, b := range c.bodies {
+		text, ok := b.body.knownText()
+		switch {
+		case !ok || opaqueCode(b.canon, text):
+			c.add(runner("feeds code to " + b.canon + " on stdin"))
+		case codeCanRun(b.canon, text, true) && (named || namesXcli(text)):
+			c.add(runner("feeds code that can run commands to " + b.canon + " on stdin"))
+		}
+	}
+	c.bodies = nil
 }
 
 // ---- words and tokens ----
@@ -180,6 +364,7 @@ type word struct {
 	brace    bool   // looks like an unquoted brace expansion {a,b} / {1..3}
 	assign   bool   // NAME=value with an unquoted name
 	shape    string // text with each expansion and glob character as \x00
+	names    bool   // the text may name xcli (namesXcli)
 }
 
 type wordBuilder struct {
@@ -271,14 +456,76 @@ const (
 )
 
 type token struct {
-	kind tokKind
-	op   string
-	w    word
+	kind       tokKind
+	op         string
+	fd         string // the file descriptor digits before a redirection operator (2>, 0<<)
+	w          word
+	start, end int // a word's byte span in its lexer's input
 }
 
 type heredoc struct {
 	delim          string
 	strip, literal bool
+	body           *hereBody
+}
+
+// hereBody is a here-document's body, filled in when the lexer reaches it.
+type hereBody struct {
+	text          string
+	done, literal bool
+}
+
+// knownText returns the text the command reads from the here-document,
+// when it is fixed: a quoted delimiter, or an unquoted one whose body has
+// no $ or ` (so no expansion) once \$, \`, \\ and \newline are decoded.
+func (h *hereBody) knownText() (string, bool) {
+	if h == nil || !h.done {
+		return "", false
+	}
+	if h.literal {
+		return h.text, true
+	}
+	var b strings.Builder
+	s := h.text
+	for i := 0; i < len(s); i++ {
+		switch ch := s[i]; ch {
+		case '$', '`':
+			return "", false
+		case '\\':
+			if i+1 < len(s) {
+				switch nx := s[i+1]; nx {
+				case '$', '`', '\\':
+					b.WriteByte(nx)
+					i++
+					continue
+				case '\n':
+					i++
+					continue
+				}
+			}
+			b.WriteByte(ch)
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return b.String(), true
+}
+
+// cmdIO is what the parser saw of one simple command's standard input.
+type cmdIO struct {
+	piped   bool      // the command reads a pipe (| or |& before it)
+	sources int       // redirections of fd 0
+	here    *hereBody // the here-document among them, if any
+}
+
+// heredoc returns the here-document that is the command's only standard
+// input, or nil. A pipe plus a redirection counts as two inputs: zsh (with
+// MULTIOS, its default) reads both, one after the other.
+func (io *cmdIO) heredoc() *hereBody {
+	if io == nil || io.piped || io.sources != 1 {
+		return nil
+	}
+	return io.here
 }
 
 // ---- lexer ----
@@ -333,8 +580,11 @@ func (l *lexer) next() (token, error) {
 				j++
 			}
 			if j < len(l.s) && (l.s[j] == '<' || l.s[j] == '>') && !(j+1 < len(l.s) && l.s[j+1] == '(') {
+				fd := l.s[l.i:j]
 				l.i = j
-				return l.operator(), nil
+				t := l.operator()
+				t.fd = fd
+				return t, nil
 			}
 		case (ch == '<' || ch == '>') && l.i+1 < len(l.s) && l.s[l.i+1] == '(':
 			return l.word()
@@ -417,7 +667,8 @@ func (l *lexer) word() (token, error) {
 	if strings.Contains(strings.ToLower(w.text), "xcli") {
 		l.c.mentions = true
 	}
-	return token{kind: tWord, w: w}, nil
+	w.names = namesXcli(w.text)
+	return token{kind: tWord, w: w, start: start, end: l.i}, nil
 }
 
 // double reads the inside of "..." (term '"') or an unquoted here-document
@@ -518,14 +769,24 @@ func (l *lexer) dollar(b *wordBuilder, inDouble bool) error {
 	return nil
 }
 
-// nested parses a command list up to the matching ")" on this lexer.
+// nested parses a command list up to the matching ")" on this lexer. A
+// here-document started inside it whose body is not inside it is read by
+// bash from the following lines, while zsh gives it an empty body and runs
+// those lines as commands: the shells disagree, so it does not parse.
 func (l *lexer) nested() error {
 	l.c.depth++
 	defer func() { l.c.depth-- }()
 	if l.c.depth > maxDepth {
 		return errSyntax
 	}
-	return (&parser{l: l}).list(true)
+	n := len(l.pending)
+	if err := (&parser{l: l}).list(true); err != nil {
+		return err
+	}
+	if len(l.pending) > n {
+		return errSyntax
+	}
+	return nil
 }
 
 func (l *lexer) arith() error {
@@ -687,21 +948,42 @@ func (l *lexer) ansiC(b *wordBuilder) error {
 	return errSyntax
 }
 
+// heredocLine returns the next line of the input (without its newline)
+// and moves past it.
+func (l *lexer) heredocLine() string {
+	end := strings.IndexByte(l.s[l.i:], '\n')
+	if end < 0 {
+		line := l.s[l.i:]
+		l.i = len(l.s)
+		return line
+	}
+	line := l.s[l.i : l.i+end]
+	l.i += end + 1
+	return line
+}
+
+func oddTrailingBackslashes(s string) bool {
+	n := 0
+	for n < len(s) && s[len(s)-1-n] == '\\' {
+		n++
+	}
+	return n%2 == 1
+}
+
 func (l *lexer) readHeredocs() error {
 	pend := l.pending
 	l.pending = nil
 	for _, h := range pend {
 		var body strings.Builder
 		for l.i < len(l.s) {
-			var line string
-			if end := strings.IndexByte(l.s[l.i:], '\n'); end < 0 {
-				line = l.s[l.i:]
-				l.i = len(l.s)
-			} else {
-				line = l.s[l.i : l.i+end]
-				l.i += end + 1
+			line := l.heredocLine()
+			// As bash and zsh do: in an unquoted body a backslash-newline
+			// joins the next line before the delimiter is compared, and a
+			// carriage return is part of the line ("EOF\r" is not "EOF").
+			for !h.literal && oddTrailingBackslashes(line) && l.i < len(l.s) {
+				line = line[:len(line)-1] + l.heredocLine()
 			}
-			cmp := strings.TrimSuffix(line, "\r")
+			cmp := line
 			if h.strip {
 				cmp = strings.TrimLeft(cmp, "\t")
 			}
@@ -710,6 +992,10 @@ func (l *lexer) readHeredocs() error {
 			}
 			body.WriteString(line)
 			body.WriteByte('\n')
+		}
+		if h.body != nil {
+			h.body.text = body.String()
+			h.body.done = true
 		}
 		if h.literal {
 			continue
@@ -751,17 +1037,55 @@ func isRedirect(op string) bool {
 
 func isKeyword(w word, kw string) bool { return !w.quoted && !w.expanded && w.text == kw }
 
+// stdinRedirect: a redirection that sets the command's standard input (no
+// fd number or 0 before <, <<, <<-, <<<, <&, <>, and any redirection of 0).
+func stdinRedirect(op, fd string) bool {
+	if fd == "0" {
+		return true
+	}
+	if fd != "" {
+		return false
+	}
+	switch op {
+	case "<", "<<", "<<-", "<<<", "<&", "<>":
+		return true
+	}
+	return false
+}
+
+// dirArg: the next word of the command in args is a directory argument
+// (of cd or pushd, or the value of git -C), which cannot name a command.
+func dirArg(args []word) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch base(args[0].text) {
+	case "cd", "pushd":
+		return true
+	case "git":
+		return args[len(args)-1].text == "-C"
+	}
+	return false
+}
+
 func (p *parser) list(inSub bool) error {
 	var args []word
 	var cases []caseState
-	redir := ""
+	redir, redirFD := "", ""
 	paren := 0
 	forSkip, nameSkip := false, false
+	var io cmdIO
+	piped := false
 	flush := func() {
 		if len(args) > 0 {
+			io.piped = piped
+			p.l.c.io = &io
 			p.l.c.simple(args, false)
+			p.l.c.io = nil
+			piped = false
 		}
 		args = nil
+		io = cmdIO{}
 	}
 	for {
 		t, err := p.l.next()
@@ -782,9 +1106,12 @@ func (p *parser) list(inSub bool) error {
 			}
 			return nil
 		case tOp:
-			redir = ""
+			redir, redirFD = "", ""
 			if isRedirect(t.op) {
-				redir = t.op
+				redir, redirFD = t.op, t.fd
+				if stdinRedirect(t.op, t.fd) {
+					io.sources++
+				}
 				continue
 			}
 			if inCase && top != caseBody {
@@ -815,14 +1142,33 @@ func (p *parser) list(inSub bool) error {
 			default:
 				flush()
 				forSkip = false
+				// A newline may follow | before the next command.
+				if t.op == "|" || t.op == "|&" {
+					piped = true
+				} else if t.op != "\n" {
+					piped = false
+				}
 			}
 		case tWord:
 			w := t.w
+			// A word that may name xcli counts for here-document code
+			// (resolveBodies) unless it is a directory argument.
+			if redir == "" && dirArg(args) {
+				if p.l == p.l.c.root {
+					p.l.c.excl = append(p.l.c.excl, [2]int{t.start, t.end})
+				}
+			} else if w.names {
+				p.l.c.names = true
+			}
 			if redir != "" {
 				if redir == "<<" || redir == "<<-" {
-					p.l.pending = append(p.l.pending, heredoc{delim: w.text, strip: redir == "<<-", literal: w.quoted})
+					hb := &hereBody{literal: w.quoted}
+					p.l.pending = append(p.l.pending, heredoc{delim: w.text, strip: redir == "<<-", literal: w.quoted, body: hb})
+					if stdinRedirect(redir, redirFD) {
+						io.here = hb
+					}
 				}
-				redir = ""
+				redir, redirFD = "", ""
 				continue
 			}
 			if inCase && top == caseSubject {
@@ -1049,6 +1395,10 @@ func (c *classifier) unwrap(args []word) int {
 // simple classifies one simple command. tailUnknown: more arguments are
 // appended at run time (the command of xargs, find -exec, parallel).
 func (c *classifier) simple(args []word, tailUnknown bool) {
+	// The parser's view of standard input belongs to this command only, not
+	// to a command it runs with other input (xargs, find -exec, ...).
+	io := c.io
+	c.io = nil
 	i := c.unwrap(args)
 	if i < 0 || i >= len(args) {
 		return
@@ -1083,7 +1433,7 @@ func (c *classifier) simple(args []word, tailUnknown bool) {
 		return
 	}
 	name := strings.ToLower(base(cmd.text))
-	if c.runner(name, rest, tailUnknown) {
+	if c.runner(name, rest, tailUnknown, io) {
 		return
 	}
 	if quiet[name] {
@@ -1091,8 +1441,10 @@ func (c *classifier) simple(args []word, tailUnknown bool) {
 		return
 	}
 	// Any other command may run its arguments (caffeinate, arch, docker
-	// exec, op run --, npx, ...): (a) a shell among them with a -c text has
-	// that text classified; (b) an argument that mentions xcli and has
+	// exec, op run --, npx, uv run, ...): (a) a shell among them with a -c
+	// text has that text classified; (b) the first interpreter among them
+	// gets the interpreter rules, with code on stdin only when the command
+	// has a stdin source; (c) an argument that mentions xcli and has
 	// whitespace is classified as a command line.
 	for j, a := range rest {
 		if a.expanded {
@@ -1105,10 +1457,17 @@ func (c *classifier) simple(args []word, tailUnknown bool) {
 			}
 		}
 	}
+	for j, a := range rest {
+		if canon, ok := wrappedInterpreter(a); ok {
+			c.interpreter(canon, rest[j+1:], io, true)
+			break
+		}
+	}
 	for _, a := range rest {
 		if !a.expanded && strings.ContainsAny(a.text, " \t\n") && strings.Contains(strings.ToLower(a.text), "xcli") {
 			sub := &classifier{depth: c.depth, tail: c.tail}
 			_ = sub.run(a.text)
+			sub.resolveBodies(a.text, true)
 			for _, f := range sub.findings {
 				c.add(f)
 			}
@@ -1280,8 +1639,9 @@ func set(xs ...string) map[string]bool {
 
 // runner handles commands that run other commands. It returns false for
 // any other command. A command it can see (a literal -c string, a literal
-// argv) is classified; one it cannot asks.
-func (c *classifier) runner(name string, args []word, tailUnknown bool) bool {
+// argv) is classified; one it cannot asks. io is the command's standard
+// input as parsed (nil when unknown).
+func (c *classifier) runner(name string, args []word, tailUnknown bool, io *cmdIO) bool {
 	switch name {
 	case "eval":
 		c.nested(args, "runs text as code with eval")
@@ -1390,20 +1750,62 @@ func (c *classifier) runner(name string, args []word, tailUnknown bool) bool {
 			return true
 		}
 		if canon, ok := isInterpreter(name); ok {
-			code, stdin := interpMode(args)
-			switch {
-			case code:
-				if interpMayRunXcli(args) {
-					c.add(runner("runs a " + canon + " one-liner that can run commands"))
-				}
-			case stdin:
-				c.add(runner("feeds code to " + canon + " on stdin"))
-			}
+			c.interpreter(canon, args, io, false)
 			return true
 		}
 		return false
 	}
 	return true
+}
+
+// interpreter applies the interpreter rules to canon run with args.
+// wrapped: the interpreter is an argument of another command (uv run
+// python -, caffeinate python3 -c ...); then code on stdin counts only when
+// the command has a standard input source (pipe, <, <<, <<<, ...), so
+// "brew install python" is not code on stdin.
+func (c *classifier) interpreter(canon string, args []word, io *cmdIO, wrapped bool) {
+	code, stdin := interpMode(canon, args)
+	switch {
+	case code:
+		if interpMayRunXcli(canon, args) {
+			c.add(runner("runs a " + canon + " one-liner that can run commands"))
+		}
+		// A here-document given as well is classified as code too, in
+		// case the option was not what it looked like.
+		if h := io.heredoc(); h != nil {
+			c.bodies = append(c.bodies, bodyCheck{canon, h})
+		}
+	case stdin:
+		if wrapped && (io == nil || (!io.piped && io.sources == 0)) {
+			return
+		}
+		// Code in a here-document that is the only input is classified
+		// once its body is read (resolveBodies).
+		if h := io.heredoc(); h != nil && !namedFD(args) {
+			c.bodies = append(c.bodies, bodyCheck{canon, h})
+		} else {
+			c.add(runner("feeds code to " + canon + " on stdin"))
+		}
+	}
+}
+
+// wrappedInterpreter: the canonical interpreter an argument names, by its
+// base name: python, python3, python3.12, pypy3, node, ruby, ... (stricter
+// than a command word: python-dateutil is not python).
+func wrappedInterpreter(w word) (string, bool) {
+	if w.expanded {
+		return "", false
+	}
+	name := strings.ToLower(base(w.text))
+	for _, p := range []string{"python", "pypy"} {
+		if rest, ok := strings.CutPrefix(name, p); ok {
+			if strings.Trim(rest, "0123456789.") == "" {
+				return p, true
+			}
+			return "", false
+		}
+	}
+	return isInterpreter(name)
 }
 
 // isCFlag: a short option cluster that contains c (-c, -lc, -qc).
@@ -1489,32 +1891,249 @@ func (c *classifier) shell(name string, args []word, tailUnknown bool) {
 	}
 }
 
-var execTokens = []string{"system", "subprocess", "popen", "exec", "spawn", "`", "os.", "child_process", "qx", "%x", "pty", "do shell script", "command(", "shell"}
+// execTokens are text (lower case) in interpreter code that can run a
+// command, or reach something that can by a name built at run time:
+// process APIs (os.system, os.exec*, os.spawn*, os.popen, subprocess, pty,
+// child_process, IO.popen, Open3, Deno.run, Bun.$, proc_open, passthru),
+// backticks, qx and %x, eval, exec and compile, dynamic imports and
+// attribute access (__import__, importlib, getattr, __dict__, globals(),
+// sys.modules, ...), runpy, ctypes and cffi.
+var execTokens = []string{
+	"system", "subprocess", "popen", "exec", "spawn", "`", "os.", "child_process", "qx", "%x", "pty",
+	"do shell script", "command(", "shell",
+	"eval", "compile", "__import__", "importlib", "import_module", "runpy", "ctypes", "cffi", "dlopen",
+	"getattr", "__dict__", "__builtins__", "globals(", "vars(", "attrgetter", "methodcaller", "sys.modules",
+	"open3", "readpipe", "syscall", "passthru", "proc_open", "deno.run", "bun.$", "new function",
+	"process.binding", "pexpect", "plumbum",
+	"breakpoint", // calls $PYTHONBREAKPOINT, which may be os.system
+}
+
+// loadTokens load other code (a module or library may run commands, such
+// as Python's sh or Node's execa). Here-document bodies are longer than a
+// one-liner and are not seen at approval time, so they count there.
+var loadTokens = []string{"import", "require", "include", "use ", "load(", "dofile", "source("}
+
+// pipeOpenInterps can run a command by opening "|cmd" or "cmd|" (perl
+// open, Ruby Kernel#open and IO.read, Tcl open), so any "|" counts.
+var pipeOpenInterps = map[string]bool{"perl": true, "ruby": true, "tclsh": true}
+
+// wordTokens are execTokens matched as whole words only (not inside a
+// longer identifier: "empty", "literal_eval", "evaluate"). For "compile" a
+// method call (re.compile) does not count either: the builtin compile only
+// makes a code object, which needs exec or eval (both tokens) to run.
+var wordTokens = map[string]bool{"pty": true, "eval": true, "compile": true}
+
+func isIdentChar(ch byte) bool { return isNameChar(ch) || ch >= 0x80 }
+
+// containsWord: w occurs in t with no identifier character just before or
+// after it (and, if noMethod, not right after a ".").
+func containsWord(t, w string, noMethod bool) bool {
+	for i := 0; ; {
+		k := strings.Index(t[i:], w)
+		if k < 0 {
+			return false
+		}
+		s, e := i+k, i+k+len(w)
+		before := s == 0 || (!isIdentChar(t[s-1]) && !(noMethod && t[s-1] == '.'))
+		after := e >= len(t) || !isIdentChar(t[e])
+		if before && after {
+			return true
+		}
+		i = s + 1
+	}
+}
+
+func isPython(canon string) bool { return canon == "python" || canon == "pypy" }
+
+// codeCanRun reports whether interpreter code (one-liner text, or a
+// here-document body when body is true) may run a command. Python has no
+// backquote syntax (Python 2's was only repr), so a backquote counts for
+// every interpreter but Python.
+func codeCanRun(canon, code string, body bool) bool {
+	t := strings.ToLower(code)
+	py := isPython(canon)
+	for _, tok := range execTokens {
+		switch {
+		case tok == "`" && py:
+		case wordTokens[tok]:
+			if containsWord(t, tok, tok == "compile") {
+				return true
+			}
+		case strings.Contains(t, tok):
+			return true
+		}
+	}
+	if pipeOpenInterps[canon] && strings.Contains(t, "|") {
+		return true
+	}
+	if !body {
+		return false
+	}
+	if py {
+		return !pythonImportsSafe(code)
+	}
+	for _, tok := range loadTokens {
+		if strings.Contains(t, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// pythonSafeModules are standard-library modules that cannot run a
+// command themselves; importing only these does not count as loading code
+// (codeCanRun). Tokens in the rest of the code still apply.
+var pythonSafeModules = set(
+	"re", "json", "sys", "pathlib", "collections", "io", "textwrap", "csv", "math", "datetime", "itertools",
+	"string", "difflib", "glob", "hashlib", "time", "html", "statistics", "random", "decimal", "functools",
+	"typing", "dataclasses", "copy", "pprint", "unicodedata", "base64", "struct", "fnmatch", "tomllib",
+	"__future__",
+)
+
+// pythonRiskyNames may not be imported by name even from a safe module
+// (from glob import os): modules that run commands or load code, and *.
+var pythonRiskyNames = set("*", "os", "subprocess", "pty", "posix", "nt", "_posixsubprocess", "shutil",
+	"importlib", "builtins", "ctypes", "multiprocessing", "runpy", "webbrowser", "platform", "pickle", "marshal")
+
+var pyIdentRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// pythonImportsSafe reports whether every import statement in code is
+// understood and imports only pythonSafeModules: "import a, b.c as d",
+// "from a.b import (c, d as e)", several statements joined with ";", and
+// backslash continuations. Any other use of the word import (inside an
+// expression, a string or a comment, a relative import) counts as unsafe.
+func pythonImportsSafe(code string) bool {
+	s := strings.ReplaceAll(code, "\\\n", " ")
+	for i := 0; ; {
+		k := strings.Index(s[i:], "import")
+		if k < 0 {
+			return true
+		}
+		at := i + k
+		i = at + 1
+		end := at + len("import")
+		if (at > 0 && isIdentChar(s[at-1])) || (end < len(s) && isIdentChar(s[end])) {
+			continue // __import__, importlib, import_module: tokens of their own
+		}
+		start := strings.LastIndexAny(s[:at], "\n;") + 1
+		prefix := strings.Fields(s[start:at])
+		switch {
+		case len(prefix) == 0:
+			// import a, b.c as d
+			names := s[end:]
+			if e := strings.IndexAny(names, "\n;#"); e >= 0 {
+				names = names[:e]
+			}
+			for _, item := range strings.Split(names, ",") {
+				f := strings.Fields(item)
+				if !(len(f) == 1 || (len(f) == 3 && f[1] == "as" && pyIdentRe.MatchString(f[2]))) || !safeModulePath(f[0]) {
+					return false
+				}
+			}
+		case len(prefix) == 2 && prefix[0] == "from":
+			// from a.b import c, d as e   /   from a import (c,\n d)
+			if !safeModulePath(prefix[1]) {
+				return false
+			}
+			names := strings.TrimLeft(s[end:], " \t")
+			if strings.HasPrefix(names, "(") {
+				e := strings.IndexByte(names, ')')
+				if e < 0 {
+					return false
+				}
+				names = names[1:e]
+			} else if e := strings.IndexAny(names, "\n;#"); e >= 0 {
+				names = names[:e]
+			}
+			for _, item := range strings.Split(names, ",") {
+				f := strings.Fields(item)
+				if len(f) == 0 && strings.TrimSpace(item) == "" {
+					continue // a trailing comma in a parenthesised list
+				}
+				if !(len(f) == 1 || (len(f) == 3 && f[1] == "as" && pyIdentRe.MatchString(f[2]))) ||
+					!(pyIdentRe.MatchString(f[0]) || f[0] == "*") || pythonRiskyNames[f[0]] {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+}
+
+// safeModulePath: a dotted module path whose top-level module is in
+// pythonSafeModules (relative imports are not).
+func safeModulePath(p string) bool {
+	parts := strings.Split(p, ".")
+	for _, part := range parts {
+		if !pyIdentRe.MatchString(part) {
+			return false
+		}
+	}
+	return pythonSafeModules[parts[0]]
+}
 
 // interpMayRunXcli: a one-liner asks only when its arguments contain
 // something that can run a command and something that mentions xcli (or
 // come from an expansion).
-func interpMayRunXcli(args []word) bool {
+func interpMayRunXcli(canon string, args []word) bool {
 	canRun, mentions := false, false
 	for _, a := range args {
-		t := strings.ToLower(a.text)
 		if a.expanded {
 			return true
 		}
-		for _, tok := range execTokens {
-			if strings.Contains(t, tok) {
-				canRun = true
-			}
+		if codeCanRun(canon, a.text, false) {
+			canRun = true
 		}
-		if strings.Contains(t, "xcli") {
+		if strings.Contains(strings.ToLower(a.text), "xcli") {
 			mentions = true
 		}
 	}
 	return canRun && mentions
 }
 
-func interpMode(args []word) (code, stdin bool) {
+var namedFDRe = regexp.MustCompile(`^\{[A-Za-z_][A-Za-z0-9_]*\}$`)
+
+// namedFD: an argument such as {fd} may be bash's named file descriptor
+// before a redirection ({fd}<<EOF), so the here-document is not stdin.
+func namedFD(args []word) bool {
 	for _, a := range args {
+		if namedFDRe.MatchString(a.text) {
+			return true
+		}
+	}
+	return false
+}
+
+// interpCodeFlags are the short options (also inside a cluster such as -ne)
+// that give an interpreter its code on the command line. The letters
+// differ: -c checks syntax in perl, ruby and node, -E is an encoding in
+// ruby and ignores the environment in python, -r loads a library in node
+// and ruby.
+var interpCodeFlags = map[string]string{
+	"python": "c", "pypy": "c", "node": "ep", "nodejs": "ep", "bun": "ep", "perl": "eE", "ruby": "e",
+	"php": "rBRE", "lua": "e", "rscript": "e", "osascript": "e",
+}
+
+// interpValued are interpreter options that take the next argument as
+// their value (so it is not the script).
+var interpValued = map[string]map[string]bool{
+	"python":    set("-W", "-X", "-Q", "--check-hash-based-pycs"),
+	"pypy":      set("-W", "-X", "-Q", "--check-hash-based-pycs"),
+	"node":      set("-r", "--require", "--import", "--loader", "--experimental-loader", "--input-type", "--title", "-C", "--conditions", "--env-file", "--inspect-port"),
+	"nodejs":    set("-r", "--require", "--import", "--loader", "--experimental-loader", "--input-type", "--title", "-C", "--conditions", "--env-file", "--inspect-port"),
+	"bun":       set("-r", "--preload", "--cwd", "--env-file", "--config"),
+	"ruby":      set("-I", "-C", "-r", "-E", "-F"),
+	"perl":      set("-I", "-M", "-m"),
+	"php":       set("-c", "-d", "-z"),
+	"osascript": set("-l", "-s"),
+	"lua":       set("-l"),
+}
+
+func interpMode(canon string, args []word) (code, stdin bool) {
+	codeFlags, valued := interpCodeFlags[canon], interpValued[canon]
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		t := a.text
 		switch {
 		case a.expanded:
@@ -1523,13 +2142,29 @@ func interpMode(args []word) (code, stdin bool) {
 			return false, true
 		case t == "--eval" || t == "--print" || strings.HasPrefix(t, "--eval=") || strings.HasPrefix(t, "--print=") || t == "eval":
 			return true, false
+		case (canon == "deno" || canon == "bun") && t == "run":
+			// deno run / bun run: the script (or - for stdin) follows.
+		case t == "--":
+			if i+1 < len(args) && args[i+1].text == "-" {
+				return false, true
+			}
+			return false, i+1 >= len(args)
 		case strings.HasPrefix(t, "--"):
+			if valued[t] {
+				i++
+			}
 		case len(t) > 1 && t[0] == '-':
-			if strings.ContainsAny(t[1:], "ceEpr") {
+			if codeFlags != "" && strings.ContainsAny(t[1:], codeFlags) {
 				return true, false
 			}
-			if t == "-m" {
-				return false, false
+			if t == "-m" && (canon == "python" || canon == "pypy") {
+				return false, false // a module
+			}
+			if canon == "php" && t == "-f" {
+				return false, false // a script file
+			}
+			if valued[t] {
+				i++
 			}
 		default:
 			return false, false // a script file
