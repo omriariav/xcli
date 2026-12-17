@@ -93,7 +93,9 @@ every part.
 
 Nothing is sent without --yes: the preview of every request (uploads and
 each thread part) is printed and the command exits 3. --dry-run prints the
-same and exits 0. Every length, file and flag is checked before the first
+same and exits 0. The preview of a post whose text contains a link has a
+"cost_hint" (the links, and the measured cost of a post with a link against
+a plain one). Every length, file and flag is checked before the first
 request. If a thread fails midway, the error lists the parts already
 published (ids and urls) so they can be deleted or continued.
 
@@ -466,8 +468,11 @@ func (e *env) countCmd() *cobra.Command {
 		Use:   "count [TEXT]",
 		Short: "Count a post's weighted length as X does (no network)",
 		Long: `Print the weighted length of a post, as X counts it, with no network I/O:
-{"weighted_length", "limit": 280, "remaining", "valid"}
-(plus "invalid_characters" when the text contains characters X rejects).
+{"weighted_length", "limit": 280, "remaining", "valid", "links"}
+("links" is the number of URLs found, 0 when there are none), plus
+"invalid_characters" when the text contains characters X rejects. A post
+with a link was measured to cost more than a plain one (see "Cost" in the
+README); "xcli preview post" shows it as "cost_hint".
 
 Rules (twitter-text v3): characters in U+0000-U+10FF (Latin, Hebrew,
 Arabic, Cyrillic, ...), U+2000-U+200D, U+2010-U+201F and U+2032-U+2037 weigh
@@ -497,6 +502,7 @@ Text from TEXT or --from-file PATH ("-" = stdin), read as post reads it.`,
 				Limit:          maxWeighted,
 				Remaining:      maxWeighted - c.Weighted,
 				Valid:          c.Weighted > 0 && c.Weighted <= maxWeighted && len(c.Invalid) == 0,
+				Links:          c.Links,
 				Invalid:        invalidList(c.Invalid),
 			})
 		},
@@ -511,6 +517,7 @@ type countResult struct {
 	Limit          int      `json:"limit"`
 	Remaining      int      `json:"remaining"`
 	Valid          bool     `json:"valid"`
+	Links          int      `json:"links"`
 	Invalid        []string `json:"invalid_characters,omitempty"`
 }
 

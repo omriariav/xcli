@@ -20,6 +20,7 @@
 - **Output**: `internal/printer/` - stdout and stderr emitters
 - **Test helpers**: `internal/apptest/` - `FakeRequester`, `NewApp`
 - **Curated commands**: `internal/cmds/<area>/` (`read`, `engage`, `publish`: post, thread, count, delete, upload and the character counter) and `internal/render/` (markdown)
+- **URL finder**: `internal/twittertext/` - URLs as X detects them (twitter-text port), shared by the character counter and the preview's `cost_hint` (`internal/app/costhint.go`)
 
 ## Invariants
 

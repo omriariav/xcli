@@ -29,7 +29,7 @@ linters:
         linters:
           - errcheck
       # Real top-level domains (passagens, immobilien, ...), not prose.
-      - path: internal/cmds/publish/tlds\.go
+      - path: internal/twittertext/tlds\.go
         linters:
           - misspell
       - text: "QF1001:"

@@ -9,7 +9,7 @@
 // A domain whose TLD is not listed here is counted character by character
 // (see urls.go).
 
-package publish
+package twittertext
 
 // countryTLDs are the country-code TLDs twitter-text recognises (all
 // ASCII ones are two letters; the rest are internationalised).

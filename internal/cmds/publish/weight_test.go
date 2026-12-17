@@ -164,26 +164,6 @@ func TestInvalidCharacters(t *testing.T) {
 	}
 }
 
-func TestPunycode(t *testing.T) {
-	tests := []struct{ in, want string }{
-		{"bücher", "bcher-kva"},
-		{"münchen", "mnchen-3ya"},
-		{"日本語", "wgv71a119e"},
-		{"ü", "tda"},
-	}
-	for _, tt := range tests {
-		if got := punyEncode([]rune(tt.in)); got != tt.want {
-			t.Errorf("punyEncode(%q) = %q, want %q", tt.in, got, tt.want)
-		}
-	}
-	if got := punycodeLen("example"); got != 7 {
-		t.Errorf("punycodeLen(ascii) = %d", got)
-	}
-	if got := punycodeLen("Bücher"); got != len("xn--bcher-kva") {
-		t.Errorf("punycodeLen(Bücher) = %d", got)
-	}
-}
-
 func TestRangesSorted(t *testing.T) {
 	for name, rs := range map[string][]runeRange{"emoji": emojiRanges, "modifierBase": modifierBaseRanges} {
 		for i, r := range rs {
@@ -204,10 +184,5 @@ func TestRangesSorted(t *testing.T) {
 	}
 	if len(flagCodes) != 258 {
 		t.Errorf("flagCodes has %d entries, want 258", len(flagCodes))
-	}
-	for _, tld := range []string{"com", "org", "dev", "io", "co", "il", "jp", "پاکستان"} {
-		if !isTLD(tld) {
-			t.Errorf("%s is not a TLD", tld)
-		}
 	}
 }

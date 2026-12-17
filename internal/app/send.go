@@ -140,6 +140,9 @@ type Preview struct {
 	Schemes     []xapi.Scheme     `json:"accepted_schemes,omitempty"`
 	Scopes      []string          `json:"scopes,omitempty"`
 	Warnings    []string          `json:"warnings,omitempty"`
+	// CostHint is set only for a create-post request whose text contains
+	// a link (costhint.go).
+	CostHint *CostHint `json:"cost_hint,omitempty"`
 }
 
 // Preview describes req without sending it. The auth scheme is resolved
@@ -174,6 +177,7 @@ func (a *App) Preview(op *spec.Operation, req *xapi.Request) Preview {
 	case req.JSONBody != nil:
 		p.ContentType = "application/json"
 		p.Body = req.JSONBody
+		p.CostHint = costHint(p.Operation, req)
 	case req.Form != nil:
 		p.ContentType = "application/x-www-form-urlencoded"
 		p.Body = flatten(redactValues(req.Form))

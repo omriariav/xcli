@@ -6,10 +6,14 @@
 // domains, path/query character sets and endings, t.co slugs, label and
 // URL length limits). No twitter-text source file was fetched or copied
 // for it: the port was written from knowledge of the library and checked
-// against its conformance vectors (weight_test.go). The TLD data it uses
-// is in tlds.go. See THIRD_PARTY_NOTICES.md.
+// against its conformance vectors (internal/cmds/publish/weight_test.go).
+// The TLD data it uses is in tlds.go. See THIRD_PARTY_NOTICES.md.
 
-package publish
+// Package twittertext finds URLs in post text the way X does (a port of
+// twitter-text's URL extraction). The post length counter in
+// internal/cmds/publish and the cost hint of a preview in internal/app
+// both use it, so they always agree on what is a link.
+package twittertext
 
 import (
 	"strings"
@@ -37,13 +41,15 @@ import (
 // scheme under a TLD newer than that list is counted character by
 // character (X may weigh it 23 if its own list is newer).
 
-type span struct{ start, end int }
+// Span is one URL found in a text: rune indexes, End exclusive.
+type Span struct{ Start, End int }
 
-func findURLs(rs []rune) []span {
-	var out []span
+// FindURLs returns the URLs in rs, in order, as X detects them.
+func FindURLs(rs []rune) []Span {
+	var out []Span
 	for i := 0; i < len(rs); {
 		if end, ok := urlAt(rs, i); ok && end > i {
-			out = append(out, span{i, end})
+			out = append(out, Span{i, end})
 			i = end
 			continue
 		}
@@ -200,7 +206,7 @@ func parseDomain(rs []rune, i int, ascii bool) (domain, bool) {
 				continue
 			}
 			tld := strings.ToLower(string(rs[l.start:c]))
-			if !isTLD(tld) {
+			if !IsTLD(tld) {
 				continue
 			}
 			d := domain{end: c}
@@ -254,7 +260,24 @@ func validLabel(s string, isName bool) bool {
 	return !(isName && strings.ContainsRune(s, '_'))
 }
 
-func isTLD(s string) bool {
+// URLs returns the URL substrings of s, in order, as X detects them
+// (FindURLs), or nil when there are none.
+func URLs(s string) []string {
+	rs := []rune(s)
+	spans := FindURLs(rs)
+	if len(spans) == 0 {
+		return nil
+	}
+	out := make([]string, len(spans))
+	for i, sp := range spans {
+		out[i] = string(rs[sp.Start:sp.End])
+	}
+	return out
+}
+
+// IsTLD reports whether s (lower case) is a TLD twitter-text recognises:
+// one of the lists in tlds.go, or punycode (xn--...).
+func IsTLD(s string) bool {
 	if countryTLD[s] || genericTLD[s] {
 		return true
 	}
@@ -376,6 +399,10 @@ func pathEndRune(r rune) bool {
 func isASCIIAlnum(r rune) bool {
 	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || isASCIIDigit(r)
 }
+
+// isInvalidChar: U+FFFE, U+FEFF and U+FFFF (characters X rejects in a
+// post) never belong to a URL.
+func isInvalidChar(r rune) bool { return r == 0xFFFE || r == 0xFEFF || r == 0xFFFF }
 
 func isASCIIDigit(r rune) bool { return r >= '0' && r <= '9' }
 

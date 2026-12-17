@@ -649,10 +649,11 @@ func TestCount(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"count", "hello https://example.com/x"}, `{"weighted_length":29,"limit":280,"remaining":251,"valid":true}`},
-		{[]string{"count", strings.Repeat("日", 141)}, `{"weighted_length":282,"limit":280,"remaining":-2,"valid":false}`},
-		{[]string{"count", "a￿"}, `{"weighted_length":3,"limit":280,"remaining":277,"valid":false,"invalid_characters":["U+FFFF"]}`},
-		{[]string{"count", ""}, `{"weighted_length":0,"limit":280,"remaining":280,"valid":false}`},
+		{[]string{"count", "hello https://example.com/x"}, `{"weighted_length":29,"limit":280,"remaining":251,"valid":true,"links":1}`},
+		{[]string{"count", "see example.com and https://a.dev/x"}, `{"weighted_length":55,"limit":280,"remaining":225,"valid":true,"links":2}`},
+		{[]string{"count", strings.Repeat("日", 141)}, `{"weighted_length":282,"limit":280,"remaining":-2,"valid":false,"links":0}`},
+		{[]string{"count", "a￿"}, `{"weighted_length":3,"limit":280,"remaining":277,"valid":false,"links":0,"invalid_characters":["U+FFFF"]}`},
+		{[]string{"count", ""}, `{"weighted_length":0,"limit":280,"remaining":280,"valid":false,"links":0}`},
 	}
 	for _, tt := range tests {
 		te := newTest(t)

@@ -6,14 +6,19 @@
 
 package publish
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/omriariav/xcli/internal/twittertext"
+)
 
 // Weighted length after X's counting rules (twitter-text, config v3):
 //
 //   - code points in U+0000–U+10FF, U+2000–U+200D, U+2010–U+201F and
 //     U+2032–U+2037 weigh 1, every other code point weighs 2;
-//   - every URL weighs 23 (urls.go decides what is a URL, as twitter-text
-//     does, including domains without a scheme such as example.com);
+//   - every URL weighs 23 (internal/twittertext decides what is a URL, as
+//     twitter-text does, including domains without a scheme such as
+//     example.com);
 //   - one emoji, including a whole sequence (ZWJ sequence, skin tone,
 //     flag, keycap, subdivision flag), weighs 2 (emoji.go);
 //   - U+FFFE, U+FEFF and U+FFFF make a post invalid.
@@ -36,19 +41,20 @@ const (
 type count struct {
 	Weighted int
 	Invalid  []rune // characters X rejects (U+FFFE, U+FEFF, U+FFFF)
+	Links    int    // URLs found (each weighs urlWeight)
 }
 
 // weigh returns the weighted length of s and the characters that make it
 // invalid.
 func weigh(s string) count {
 	rs := []rune(s)
-	urls := findURLs(rs)
-	var c count
+	urls := twittertext.FindURLs(rs)
+	c := count{Links: len(urls)}
 	u := 0
 	for i := 0; i < len(rs); {
-		if u < len(urls) && urls[u].start == i {
+		if u < len(urls) && urls[u].Start == i {
 			c.Weighted += urlWeight
-			i = urls[u].end
+			i = urls[u].End
 			u++
 			continue
 		}
