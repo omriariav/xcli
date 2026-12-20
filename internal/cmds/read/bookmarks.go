@@ -47,8 +47,13 @@ removed does not matter: the others still mark the boundary.
   - --peek: show what would be new, leave the state alone.
 
 --folder lists a bookmark folder (getUsersBookmarksByFolderId); the API
-returns post ids only for folders (read them with xcli read).`,
-		Example: "  xcli bookmarks --limit 10\n  xcli bookmarks --new\n  xcli bookmarks --new --peek --limit 50",
+returns post ids only for folders (read them with xcli read). Find a
+folder id with: xcli users get-users-bookmark-folders --id me
+
+--new works with --folder too. Each folder keeps its own seen list in
+state, under bookmarks.seen.<folder id>, separate from the main
+bookmarks.seen list.`,
+		Example: "  xcli bookmarks --limit 10\n  xcli bookmarks --new\n  xcli bookmarks --new --peek --limit 50\n  xcli bookmarks --folder FOLDER_ID --new --limit 20",
 		Args:    noArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			if err := checkLimit(limit); err != nil {
@@ -69,9 +74,9 @@ returns post ids only for folders (read them with xcli read).`,
 	}
 	f := c.Flags()
 	f.IntVar(&limit, "limit", defaultLimit, "maximum bookmarks to fetch (each billed)")
-	f.BoolVar(&fresh, "new", false, "only bookmarks added since the last --new run")
+	f.BoolVar(&fresh, "new", false, "only bookmarks added since the last --new run (also with --folder)")
 	f.BoolVar(&peek, "peek", false, "with --new: do not update the seen set")
-	f.StringVar(&folder, "folder", "", "list this bookmark folder (post ids only)")
+	f.StringVar(&folder, "folder", "", "list this bookmark folder (post ids only); with --new it has its own seen set")
 	f.StringVar(&token, "pagination-token", "", "continue from a previous page's token")
 	return c
 }
