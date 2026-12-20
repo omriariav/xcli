@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/omriariav/xcli/internal/auth"
+	"github.com/omriariav/xcli/internal/postcache"
 	"github.com/omriariav/xcli/internal/printer"
 	"github.com/omriariav/xcli/internal/spec"
 	"github.com/omriariav/xcli/internal/xapi"
@@ -65,7 +66,8 @@ type App struct {
 	BaseURL string
 	// Home overrides the state directory; "" means spec.Home().
 	Home string
-	// Now is the clock used for cache expiry.
+	// Now is the clock used for cache expiry (state lookups and the post
+	// cache).
 	Now func() time.Time
 
 	clientMu  sync.Mutex
@@ -82,6 +84,13 @@ type App struct {
 	regErr    error
 	regSet    bool
 	state     *State
+
+	cacheMu     sync.Mutex
+	cache       *postcache.Cache
+	cacheErr    error // invalid cache variables, for the warning
+	cacheSet    bool
+	cacheNoted  atomic.Bool
+	cacheWarned atomic.Bool
 
 	warnMu   sync.Mutex
 	warnings []string

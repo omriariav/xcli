@@ -239,6 +239,12 @@ var cases = []struct {
 	{`xcli balance`, "", ""},
 	{`xcli balance --yes $X`, "", ""},
 	{`alias r='xcli read'`, "", ""},
+	// The post cache commands: local only, never asked about.
+	{`xcli cache stats`, "", ""},
+	{`xcli cache stats --json`, "", ""},
+	{`xcli cache clear`, "", ""},
+	{`xcli cache clear --expired`, "", ""},
+	{`xcli cache clear && xcli post hi --yes`, "write", "`xcli post … --yes` would publish to X"},
 	// Globs and brackets in the command name: matched as a pattern.
 	{`./[x]cli post hi --yes`, "write", ""},
 	{`./xc[l]i post hi --yes`, "write", ""},

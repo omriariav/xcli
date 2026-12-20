@@ -24,7 +24,7 @@ func newPreviewCommand(d deps) *cobra.Command {
 		Short: "Show what a command would send; it " + previewSentence,
 		Long: `Run any request-making xcli command as a preview: it prints what the command prints with --dry-run (exit 0).
 xcli preview ` + previewSentence + `; --yes and --dry-run=false are refused.
-Commands with no request to preview (auth, spec, ops, describe, completion, preview itself) are refused.
+Commands with no request to preview (auth, spec, ops, describe, completion, cache, preview itself) are refused.
 A post whose text contains a link gets a "cost_hint" in its preview: the links found and the measured cost of a post with a link against a plain one.`,
 		Example: `  xcli preview post "hello"
   xcli preview follow @xdevelopers

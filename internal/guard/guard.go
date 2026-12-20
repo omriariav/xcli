@@ -2183,6 +2183,10 @@ var ReadOnlyCommands = []string{
 	"read", "timeline", "mentions", "likes", "search", "user", "whoami", "bookmarks", "balance", "count",
 	"ops", "describe", "version", "help", "completion", "guard",
 	"dm list", "auth status", "auth check", "auth scopes", "spec version", "spec diff",
+	// cache clear is here although it deletes files: it only empties the
+	// local post cache, which the next read rebuilds; nothing on X changes
+	// and nothing irreplaceable is lost.
+	"cache stats", "cache clear",
 }
 
 // WriteCommands are the curated commands that change data on X (with

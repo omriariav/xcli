@@ -19,7 +19,8 @@
 - **Guard**: `cmd/guard.go` (`xcli guard claude-code`, hidden) and `internal/guard/` (shell-line classifier)
 - **Output**: `internal/printer/` - stdout and stderr emitters
 - **Test helpers**: `internal/apptest/` - `FakeRequester`, `NewApp`
-- **Curated commands**: `internal/cmds/<area>/` (`read`, `engage`, `publish`: post, thread, count, delete, upload and the character counter) and `internal/render/` (markdown)
+- **Curated commands**: `internal/cmds/<area>/` (`read`, `engage`, `publish`: post, thread, count, delete, upload and the character counter; `cache`: `cache stats|clear`) and `internal/render/` (markdown)
+- **Post cache**: `internal/postcache/` - `$XCLI_HOME/cache/posts/<id>.json`, written by `read` and the list commands, served to `read`; reached through `App.PostCache` (nil when off, in a dry run or a preview) and `App.PostCacheAdmin`
 - **URL finder**: `internal/twittertext/` - URLs as X detects them (twitter-text port), shared by the character counter and the preview's `cost_hint` (`internal/app/costhint.go`)
 
 ## Invariants
@@ -34,7 +35,7 @@ These must not be broken. Tests enforce most of them.
 6. Values outside the spec's lists (enums, ranges, undeclared `-p` names) warn and are still sent; only `--strict` turns them into errors. The spec's enums are incomplete.
 7. Credentials go only to X hosts (or the configured loopback base URL); never follow a redirect to another host with credentials.
 8. Send the spec's parameter names (`post.fields`), and read payloads accepting both spellings (`note_post` and `note_tweet`, `referenced_posts` and `referenced_tweets`).
-9. Read defaults stay small (X bills per resource): `--limit` of 20 or less, no more pages than the limit needs, only the fields rendered.
+9. Read defaults stay small (X bills per resource): `--limit` of 20 or less, no more pages than the limit needs, only the fields rendered. Exception: lists also request the post and user fields `read` asks for, so a listed plain post can be served to `read` from the post cache; they still add no expansions (measured 2026-12-20: no extra cost). Changing any read or list field set means bumping `postcache.Version` (`TestCacheFieldSetsPinned` enforces it).
 10. A curated top-level name must not equal a generated group or a built-in; startup panics and a test fails if it does.
 11. Every auth error carries the exact fixing command in its `fix` field. A failed keychain read means the credential is unknown, never absent: do not report "not configured" or prompt for re-entry.
 12. `auth logout` and every other destructive command go through the `--yes` guard (without it: preview, exit 3).

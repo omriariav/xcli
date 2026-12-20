@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -641,6 +642,47 @@ func TestDelete(t *testing.T) {
 	}
 	if err := newTest(t).run("delete", "nope"); xerr.ExitCode(err) != 2 {
 		t.Errorf("bad ref: %v", err)
+	}
+}
+
+// A confirmed delete drops the post from the local post cache; a refused
+// or unconfirmed one leaves it.
+func TestDeleteRemovesCachedPost(t *testing.T) {
+	seed := func(te *testEnv) string {
+		t.Helper()
+		pc := te.App.PostCache()
+		if pc == nil {
+			t.Fatal("no cache")
+		}
+		pc.PutRead("123", map[string]any{"data": map[string]any{"id": "123", "text": "hi", "author_id": "1"}})
+		p := filepath.Join(te.Home, "cache", "posts", "123.json")
+		if _, err := os.Stat(p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	te := newTest(t)
+	p := seed(te)
+	if err := te.run("delete", "123"); xerr.ExitCode(err) != 3 {
+		t.Fatalf("without --yes: %v", err)
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Error("entry removed although nothing was deleted")
+	}
+	te.App.Opts.Yes = true
+	te.Fake.PushJSON(200, `{"data":{"deleted":false}}`)
+	if err := te.run("delete", "123"); xerr.ExitCode(err) != 5 {
+		t.Fatalf("unconfirmed: %v", err)
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Error("entry removed although X did not confirm the delete")
+	}
+	te.Fake.PushJSON(200, `{"data":{"deleted":true}}`)
+	if err := te.run("delete", "https://x.com/someone/status/123"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("entry kept after delete: %v", err)
 	}
 }
 
