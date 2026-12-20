@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/omriariav/xcli/internal/app"
+	"github.com/omriariav/xcli/internal/postcache"
 	"github.com/omriariav/xcli/internal/printer"
 	"github.com/omriariav/xcli/internal/render"
 	"github.com/omriariav/xcli/internal/xerr"
@@ -28,10 +29,16 @@ import (
 // renderers read both spellings.
 const (
 	// listPostFields serve every list of posts: enough to show author,
-	// time, metrics, kind (reply/quote/repost) and the full text.
-	listPostFields  = "created_at,author_id,public_metrics,referenced_posts,note_post,entities"
+	// time, metrics, kind (reply/quote/repost) and the full text. They
+	// also carry every other post field `read` asks for (conversation_id,
+	// attachments, article), and listUserFields every user field, so a
+	// listed post with no referenced posts and no media renders exactly as
+	// `read` would and can be served from the post cache. Fields are not
+	// billed objects (measured 2026-12-20: 50 mentions cost $0.08 with and
+	// without the extra fields); expansions are, so lists add none.
+	listPostFields  = "created_at,author_id,public_metrics,referenced_posts,note_post,entities,conversation_id,attachments,article"
 	listExpansions  = "author_id"
-	listUserFields  = "username,name"
+	listUserFields  = "username,name,verified"
 	readPostFields  = "created_at,author_id,public_metrics,conversation_id,referenced_posts,entities,attachments,article,note_post"
 	readUserFields  = "username,name,verified"
 	readMediaFields = "type,url,preview_image_url,alt_text"
@@ -224,11 +231,29 @@ func isoTime(flag, s string) (string, error) {
 }
 
 // runList is the body shared by timeline, mentions, likes and search.
-func runList(ctx context.Context, a *app.App, op string, in app.CallInput, limit int, title func(map[string]any) string) error {
+// source names the command in the post cache.
+func runList(ctx context.Context, a *app.App, source, op string, in app.CallInput, limit int, title func(map[string]any) string) error {
+	pc, err := a.PostCache() // before the request: a bad setting fails before anything is billed
+	if err != nil {
+		return err
+	}
 	in.QuietNextToken = !a.Opts.JSON // the markdown footer names the token
 	payload, err := a.Paginate(ctx, op, in, limit, pagesFor(limit))
 	if err != nil {
 		return err
 	}
+	cacheList(pc, source, payload)
 	return emit(a, payload, func() string { return postsMarkdown(title(payload), payload) })
+}
+
+// cacheList keeps the full post objects of a list payload in the post
+// cache (shape list), so a later `read` of one of them may need no
+// request. pc is nil when the cache is off, in a dry run or a preview.
+// Every list of full posts goes through here: timeline, mentions, likes,
+// search, bookmarks (not --folder, which returns ids only) and the
+// `read --thread` search.
+func cacheList(pc *postcache.Cache, source string, payload map[string]any) {
+	if pc != nil {
+		pc.PutList(source, payload)
+	}
 }

@@ -6,16 +6,25 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/omriariav/xcli/internal/app"
+	"github.com/omriariav/xcli/internal/postcache"
+	"github.com/omriariav/xcli/internal/printer"
 	"github.com/omriariav/xcli/internal/render"
+	"github.com/omriariav/xcli/internal/xerr"
 	"github.com/spf13/cobra"
 )
 
 const threadNote = "_Recent search covers only the last 7 days: posts of this thread older than that are not included._"
 
+// cachedLine ends the markdown of a post served from the post cache.
+func cachedLine(at time.Time) string {
+	return "_Cached copy fetched " + at.UTC().Format("2006-01-02 15:04Z") + "; metrics are as of then. Pass --no-cache for a fresh read._"
+}
+
 func newRead(a *app.App) *cobra.Command {
-	var thread bool
+	var thread, noCache bool
 	var limit int
 	c := &cobra.Command{
 		Use:   "read <post>",
@@ -26,8 +35,21 @@ the posts it replies to / quotes / reposts, and media with alt text.
 
 --thread also fetches the author's own posts in the same conversation
 (searchPostsRecent: conversation_id:<id> from:<author>), oldest first.
-Recent search covers only the last 7 days.`,
-		Example: "  xcli read https://x.com/jack/status/20\n  xcli read 20 --thread --json",
+Recent search covers only the last 7 days.
+
+Cache: a post already fetched is served from the local post cache
+($XCLI_HOME/cache/posts) with no request, for 7 days (XCLI_CACHE_TTL, e.g.
+72h or 3d). X bills a post once per UTC day, so on the day it was fetched a
+cached read saves time, not money; from the next UTC day until the copy
+expires it saves the charge. A post listed by bookmarks, timeline,
+mentions, likes or search is served too when it is plain: no reply, quote,
+repost or media; one listed by an owned read (your bookmarks, mentions,
+likes or posts) avoids the standard read price. A cached copy ends with a
+line saying when it was fetched (its metrics are as of then); with --json
+it has "cached": true and "fetched_at". --no-cache skips the lookup, calls
+the API and refreshes the copy. XCLI_CACHE=off turns the cache off. The
+--thread search is always live. See xcli cache stats.`,
+		Example: "  xcli read https://x.com/jack/status/20\n  xcli read 20 --thread --json\n  xcli read 20 --no-cache",
 		Args:    oneArg("a post URL or numeric id"),
 		RunE: func(c *cobra.Command, args []string) error {
 			id, err := app.ParsePostID(args[0])
@@ -37,15 +59,40 @@ Recent search covers only the last 7 days.`,
 			if err := checkLimit(limit); err != nil {
 				return err
 			}
-			ctx := c.Context()
-			q := url.Values{}
-			q.Set("post.fields", readPostFields)
-			q.Set("expansions", readExpansions)
-			q.Set("user.fields", readUserFields)
-			q.Set("media.fields", readMediaFields)
-			payload, err := a.Call(ctx, "getPostsById", app.CallInput{PathParams: map[string]string{"id": id}, Query: q})
+			pc, err := a.PostCache() // nil when off, in a dry run or a preview
 			if err != nil {
 				return err
+			}
+			ctx := c.Context()
+			var payload map[string]any
+			var hit *postcache.Hit
+			if pc != nil && !noCache {
+				if h, ok := pc.Lookup(id); ok {
+					hit, payload = h, h.Payload
+				}
+			}
+			if hit == nil {
+				q := url.Values{}
+				q.Set("post.fields", readPostFields)
+				q.Set("expansions", readExpansions)
+				q.Set("user.fields", readUserFields)
+				q.Set("media.fields", readMediaFields)
+				payload, err = a.Call(ctx, "getPostsById", app.CallInput{PathParams: map[string]string{"id": id}, Query: q})
+				if err != nil {
+					if e, ok := xerr.As(err); ok && e.Status == 404 && pc != nil {
+						pc.Remove(id)
+					}
+					return err
+				}
+				if pc != nil {
+					if _, ok := payload["data"].(map[string]any); ok {
+						pc.PutRead(id, payload)
+					} else {
+						pc.Remove(id) // not found or not visible: drop any copy
+					}
+				}
+			} else if a.Opts.Verbose {
+				printer.Note(a.ErrOut, "post %s served from the local cache (fetched %s); no request sent", id, hit.FetchedAt.Format(time.RFC3339))
 			}
 			post, _ := payload["data"].(map[string]any)
 			if post == nil {
@@ -60,10 +107,17 @@ Recent search covers only the last 7 days.`,
 				if err != nil {
 					return err
 				}
+				if threadPayload != nil {
+					cacheList(pc, "thread", threadPayload)
+				}
 			}
 			if a.Opts.JSON {
 				if threadPayload != nil {
 					payload["thread"] = threadPayload
+				}
+				if hit != nil {
+					payload["cached"] = true
+					payload["fetched_at"] = hit.FetchedAt.Format(time.RFC3339)
 				}
 				return emit(a, payload, nil)
 			}
@@ -91,13 +145,18 @@ Recent search covers only the last 7 days.`,
 				}
 				b.WriteString(threadNote + "\n")
 			}
-			_, err = fmt.Fprint(a.Out, strings.TrimRight(b.String(), "\n")+"\n")
+			out := strings.TrimRight(b.String(), "\n") + "\n"
+			if hit != nil {
+				out += "\n" + cachedLine(hit.FetchedAt) + "\n"
+			}
+			_, err = fmt.Fprint(a.Out, out)
 			return err
 		},
 	}
 	f := c.Flags()
 	f.BoolVar(&thread, "thread", false, "also fetch the author's own posts in the same conversation (last 7 days)")
 	f.IntVar(&limit, "limit", defaultLimit, "with --thread: maximum thread posts to fetch (each billed; at least 10 are requested)")
+	f.BoolVar(&noCache, "no-cache", false, "skip the local post cache: call the API and refresh the cached copy")
 	return c
 }
 

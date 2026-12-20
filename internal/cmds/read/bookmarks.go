@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/omriariav/xcli/internal/app"
+	"github.com/omriariav/xcli/internal/postcache"
 	"github.com/omriariav/xcli/internal/printer"
 	"github.com/omriariav/xcli/internal/render"
 	"github.com/omriariav/xcli/internal/xerr"
@@ -52,7 +53,11 @@ folder id with: xcli users get-users-bookmark-folders --id me
 
 --new works with --folder too. Each folder keeps its own seen list in
 state, under bookmarks.seen.<folder id>, separate from the main
-bookmarks.seen list.`,
+bookmarks.seen list.
+
+The posts it lists (not --folder ids) are kept in the local post cache, so
+a later xcli read of a plain one needs no request: bookmarks are an owned
+read, billed far below a standard read (see xcli read --help).`,
 		Example: "  xcli bookmarks --limit 10\n  xcli bookmarks --new\n  xcli bookmarks --new --peek --limit 50\n  xcli bookmarks --folder FOLDER_ID --new --limit 20",
 		Args:    noArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
@@ -128,16 +133,34 @@ func (r *bookmarkRun) title() string {
 	return "Bookmarks"
 }
 
+// cache returns the post cache for this run: nil for a folder (the API
+// returns post ids only there), or when the cache is off.
+func (r *bookmarkRun) cache() (*postcache.Cache, error) {
+	if r.folder != "" {
+		return nil, nil
+	}
+	return r.a.PostCache()
+}
+
 func (r *bookmarkRun) runPlain(c *cobra.Command, token string) error {
+	pc, err := r.cache()
+	if err != nil {
+		return err
+	}
 	payload, err := r.a.Paginate(c.Context(), r.op(), r.input(token, 0), r.limit, pagesFor(r.limit))
 	if err != nil {
 		return err
 	}
+	cacheList(pc, "bookmarks", payload)
 	return emit(r.a, payload, func() string { return postsMarkdown(r.title(), payload) })
 }
 
 func (r *bookmarkRun) runNew(c *cobra.Command, peek bool) error {
 	a, ctx := r.a, c.Context()
+	pc, err := r.cache()
+	if err != nil {
+		return err
+	}
 	var seen []string
 	have := a.State().Get(r.key(), &seen)
 
@@ -147,6 +170,7 @@ func (r *bookmarkRun) runNew(c *cobra.Command, peek bool) error {
 		if err != nil {
 			return err
 		}
+		cacheList(pc, "bookmarks", payload)
 		ids := itemIDs(render.Posts(payload))
 		if !peek {
 			if err := a.State().Set(r.key(), mergeSeen(ids, nil)); err != nil {
@@ -235,6 +259,7 @@ func (r *bookmarkRun) runNew(c *cobra.Command, peek bool) error {
 		meta["truncated"] = true
 	}
 	payload["meta"] = meta
+	cacheList(pc, "bookmarks", payload)
 
 	return emit(a, payload, func() string {
 		var b strings.Builder

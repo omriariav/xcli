@@ -253,13 +253,18 @@ func WithNow(t time.Time) Option { return func(a *app.App) { a.Now = func() time
 
 // NewApp builds an App wired to a FakeRequester, a MemStore, the embedded
 // registry and a temporary XCLI_HOME (also set in the environment, with
-// XCLI_CRED_BACKEND=env, for the test's duration).
+// XCLI_CRED_BACKEND=env and the XCLI_CACHE* variables cleared, for the
+// test's duration). The post cache lives under that home.
 func NewApp(t testing.TB, opts ...Option) *Env {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("XCLI_HOME", home)
 	t.Setenv("XCLI_CRED_BACKEND", "env")
 	t.Setenv("XCLI_SPEC", "")
+	// The post cache runs with its defaults unless a test sets these.
+	t.Setenv("XCLI_CACHE", "")
+	t.Setenv("XCLI_CACHE_TTL", "")
+	t.Setenv("XCLI_CACHE_MAX_ENTRIES", "")
 	fake := NewFakeRequester()
 	store := NewMemStore()
 	var out, errOut bytes.Buffer

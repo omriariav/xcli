@@ -551,6 +551,10 @@ func (e *env) deleteCmd() *cobra.Command {
 				}
 				return xe
 			}
+			// The post is gone from X: drop any cached copy (best effort).
+			if pc, err := e.a.PostCache(); err == nil && pc != nil {
+				pc.Remove(id)
+			}
 			return e.writeCompact(map[string]any{"deleted": true, "id": id, "url": postURL(id)})
 		},
 	}

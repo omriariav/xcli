@@ -43,7 +43,7 @@ With --user: that user's posts (getUsersPosts). Default 20 posts.`,
 			if user != "" {
 				op, ref = "getUsersPosts", user
 			}
-			return runList(c.Context(), a, op, app.CallInput{PathParams: map[string]string{"id": ref}, Query: q}, limit,
+			return runList(c.Context(), a, "timeline", op, app.CallInput{PathParams: map[string]string{"id": ref}, Query: q}, limit,
 				func(p map[string]any) string {
 					if user == "" {
 						return "Home timeline"
@@ -80,7 +80,7 @@ func newMentions(a *app.App) *cobra.Command {
 			if token != "" {
 				q.Set("pagination_token", token)
 			}
-			return runList(c.Context(), a, "getUsersMentions", app.CallInput{PathParams: map[string]string{"id": "me"}, Query: q}, limit,
+			return runList(c.Context(), a, "mentions", "getUsersMentions", app.CallInput{PathParams: map[string]string{"id": "me"}, Query: q}, limit,
 				func(map[string]any) string { return "Mentions" })
 		},
 	}
@@ -111,7 +111,7 @@ func newLikes(a *app.App) *cobra.Command {
 			if token != "" {
 				q.Set("pagination_token", token)
 			}
-			return runList(c.Context(), a, "getUsersLikedPosts", app.CallInput{PathParams: map[string]string{"id": ref}, Query: q}, limit,
+			return runList(c.Context(), a, "likes", "getUsersLikedPosts", app.CallInput{PathParams: map[string]string{"id": ref}, Query: q}, limit,
 				func(p map[string]any) string { return "Likes by " + userLabel(ref, p) })
 		},
 	}
@@ -176,7 +176,7 @@ The API returns at least 10 posts per request.`,
 			if archive {
 				op = "searchPostsAll"
 			}
-			return runList(c.Context(), a, op, app.CallInput{Query: q}, limit,
+			return runList(c.Context(), a, "search", op, app.CallInput{Query: q}, limit,
 				func(map[string]any) string { return "Search: " + query })
 		},
 	}

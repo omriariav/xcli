@@ -19,7 +19,8 @@
 - **Guard**: `cmd/guard.go` (`xcli guard claude-code`, hidden) and `internal/guard/` (shell-line classifier)
 - **Output**: `internal/printer/` - stdout and stderr emitters
 - **Test helpers**: `internal/apptest/` - `FakeRequester`, `NewApp`
-- **Curated commands**: `internal/cmds/<area>/` (`read`, `engage`, `publish`: post, thread, count, delete, upload and the character counter) and `internal/render/` (markdown)
+- **Curated commands**: `internal/cmds/<area>/` (`read`, `engage`, `publish`: post, thread, count, delete, upload and the character counter; `cache`: `cache stats|clear`) and `internal/render/` (markdown)
+- **Post cache**: `internal/postcache/` - `$XCLI_HOME/cache/posts/<id>.json`, written by `read` and the list commands, served to `read`; reached through `App.PostCache` (nil when off, in a dry run or a preview) and `App.PostCacheAdmin`
 - **URL finder**: `internal/twittertext/` - URLs as X detects them (twitter-text port), shared by the character counter and the preview's `cost_hint` (`internal/app/costhint.go`)
 
 ## Invariants
