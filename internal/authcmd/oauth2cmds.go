@@ -192,12 +192,15 @@ X_OAUTH2_CLIENT_SECRET.`, strings.Join(auth.MinimalScopes, ", "), auth.DefaultLo
 			if err != nil {
 				return err
 			}
-			var specAuth, specToken string
+			var specToken string
 			var specScopes []string
 			if d.Security != nil {
-				specAuth, specToken, specScopes = d.Security()
+				// The spec's authorize URL is deliberately ignored: it lists
+				// api.x.com/2/oauth2/authorize, which answers 403 in a browser
+				// (issue #1). The consent page lives at auth.DefaultAuthorizeURL.
+				_, specToken, specScopes = d.Security()
 			}
-			authURL = firstNonEmpty(authURL, specAuth, auth.DefaultAuthorizeURL)
+			authURL = firstNonEmpty(authURL, auth.DefaultAuthorizeURL)
 			tokenURL = firstNonEmpty(tokenURL, specToken, auth.DefaultTokenURL)
 
 			req := &scopeRequest{scopes: scopes, forNames: forNames, add: add, readonly: readonly, noRefresh: noRef, specScopes: specScopes}
@@ -308,7 +311,7 @@ X_OAUTH2_CLIENT_SECRET.`, strings.Join(auth.MinimalScopes, ", "), auth.DefaultLo
 	f.IntVar(&port, "port", auth.DefaultLoginPort, "loopback port for the callback http://127.0.0.1:<port>/callback")
 	f.BoolVar(&noBrowser, "no-browser", false, "print the authorize URL instead of opening a browser")
 	f.BoolVar(&secretStdin, "client-secret-stdin", false, "read a confidential client's secret from stdin and store it")
-	f.StringVar(&authURL, "authorize-url", "", "override the authorize URL (default: from the API spec, else "+auth.DefaultAuthorizeURL+")")
+	f.StringVar(&authURL, "authorize-url", "", "override the authorize URL (default: "+auth.DefaultAuthorizeURL+")")
 	f.StringVar(&tokenURL, "token-url", "", "override the token URL (default: from the API spec, else "+auth.DefaultTokenURL+")")
 	_ = f.MarkHidden("authorize-url")
 	_ = f.MarkHidden("token-url")

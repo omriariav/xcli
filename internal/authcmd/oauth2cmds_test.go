@@ -169,6 +169,53 @@ func TestLoginScopeSelection(t *testing.T) {
 	}
 }
 
+// loginAuthorizeURL runs `auth login` with a spec reporting specAuth as its
+// authorize URL and returns the URL handed to the browser hook.
+func loginAuthorizeURL(t *testing.T, specAuth string, args ...string) *url.URL {
+	t.Helper()
+	ls := newLoginServer(t)
+	e, _ := loginEnv(t, ls, map[string]string{"oauth2_client_id": "cid"})
+	sec := e.sec
+	e.sec = func() (string, string, []string) {
+		_, tokenURL, scopes := sec()
+		return specAuth, tokenURL, scopes
+	}
+	inner := openBrowser
+	var got string
+	openBrowser = func(u string) error {
+		got = u
+		return inner(u)
+	}
+	t.Cleanup(func() { openBrowser = inner })
+	if err := run(t, e, "", append([]string{"login", "--port", "0"}, args...)...); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(got)
+	if err != nil || got == "" {
+		t.Fatalf("browser URL = %q, err %v", got, err)
+	}
+	return u
+}
+
+// Regression for issue #1: the spec lists api.x.com for the authorize URL,
+// which answers 403 in a browser; login must use the x.com consent page.
+func TestLoginIgnoresSpecAuthorizeURL(t *testing.T) {
+	u := loginAuthorizeURL(t, "https://api.x.com/2/oauth2/authorize")
+	if got := u.Scheme + "://" + u.Host + u.Path; got != "https://x.com/i/oauth2/authorize" {
+		t.Fatalf("authorize URL = %s, want https://x.com/i/oauth2/authorize", got)
+	}
+	if u.Query().Get("client_id") != "cid" {
+		t.Errorf("query lost: %v", u.Query())
+	}
+}
+
+func TestLoginAuthorizeURLFlag(t *testing.T) {
+	u := loginAuthorizeURL(t, "https://api.x.com/2/oauth2/authorize", "--authorize-url", "https://example.invalid/authz")
+	if got := u.Scheme + "://" + u.Host + u.Path; got != "https://example.invalid/authz" {
+		t.Fatalf("authorize URL = %s, want https://example.invalid/authz", got)
+	}
+}
+
 func keys(m map[string]string) []string {
 	var out []string
 	for k := range m {
