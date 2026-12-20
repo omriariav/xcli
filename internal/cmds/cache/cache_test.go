@@ -61,9 +61,9 @@ func post(id string) map[string]any {
 // and another hit on 20 (none): 6 hits, 2 saved reads, plus 2 misses.
 func seed(t *testing.T, env *apptest.Env, now *time.Time) {
 	t.Helper()
-	pc, err := env.App.PostCache()
-	if err != nil || pc == nil {
-		t.Fatalf("cache %v %v", pc, err)
+	pc := env.App.PostCache()
+	if pc == nil {
+		t.Fatal("no cache")
 	}
 	pc.PutRead("20", map[string]any{"data": post("20"), "includes": map[string]any{"users": []any{map[string]any{"id": "9"}}}})
 	*now = t0.Add(time.Hour)
@@ -163,11 +163,37 @@ func TestStatsEmptyAndOff(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(env.Home, "cache")); !errors.Is(err, fs.ErrNotExist) {
 		t.Error("stats created the cache directory")
 	}
-	// An invalid setting is a usage error.
-	env2, _ := newEnv(t) // clears XCLI_CACHE
+}
+
+// An invalid setting never stops stats or clear: one warning, then the
+// default is used.
+func TestInvalidSettingUsesDefaults(t *testing.T) {
+	env, now := newEnv(t)
+	seed(t, env, now)
+	env2, _ := newEnv(t) // another process; clears the variables
+	env2.App.Home = env.Home
+	*now = t0.Add(7*24*time.Hour + 30*time.Minute) // 20 expired under the default 7d
+	env2.App.Now = func() time.Time { return *now }
 	t.Setenv("XCLI_CACHE_TTL", "forever")
-	if err := run(env2, "cache", "stats"); xerr.ExitCode(err) != 2 || !strings.Contains(err.Error(), "XCLI_CACHE_TTL") {
-		t.Errorf("err = %v", err)
+	t.Setenv("XCLI_CACHE_MAX_ENTRIES", "lots")
+	if err := run(env2, "cache", "stats"); err != nil {
+		t.Fatalf("stats: %v", err)
+	}
+	if out := env2.Out.String(); !strings.Contains(out, "- **Lifetime:** 7d · **Bound:** 5000 entries\n") || !strings.Contains(out, "expired 1") {
+		t.Errorf("stats with defaults:\n%s", out)
+	}
+	if err := run(env2, "cache", "clear", "--expired"); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if !strings.Contains(env2.Out.String(), "Removed 1 expired cached post.") {
+		t.Errorf("clear --expired: %s", env2.Out.String())
+	}
+	if err := run(env2, "cache", "clear"); err != nil || !strings.Contains(env2.Out.String(), "Removed 2 cached posts.") {
+		t.Errorf("clear: %v %s", err, env2.Out.String())
+	}
+	errOut := env2.ErrOut.String()
+	if strings.Count(errOut, "warning:") != 1 || !strings.Contains(errOut, `XCLI_CACHE_TTL="forever" is not valid`) || !strings.Contains(errOut, `XCLI_CACHE_MAX_ENTRIES="lots" is not valid`) || !strings.Contains(errOut, "using the default") {
+		t.Errorf("warnings:\n%s", errOut)
 	}
 }
 

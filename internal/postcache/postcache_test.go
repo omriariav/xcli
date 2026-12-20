@@ -3,14 +3,13 @@ package postcache
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/omriariav/xcli/internal/xerr"
 )
 
 var t0 = time.Date(2026, 12, 20, 10, 30, 0, 0, time.UTC)
@@ -95,14 +94,29 @@ func TestSettingsFromEnv(t *testing.T) {
 		t.Setenv(EnvMaxEntries, tc.max)
 		s, err := SettingsFromEnv()
 		if tc.errVar != "" {
-			if xerr.ExitCode(err) != 2 || !strings.Contains(err.Error(), tc.errVar) {
-				t.Errorf("%+v: err = %v, want a usage error naming %s", tc, err, tc.errVar)
+			def := Settings{true, DefaultTTL, DefaultMaxEntries}
+			if err == nil || !strings.Contains(err.Error(), tc.errVar) || !strings.Contains(err.Error(), fmt.Sprintf("%q", tc.ttl+tc.max)) {
+				t.Errorf("%+v: err = %v, want one naming %s and its value", tc, err, tc.errVar)
+			}
+			if s != def {
+				t.Errorf("%+v: settings %+v, want the defaults", tc, s)
 			}
 			continue
 		}
 		if err != nil || s != tc.want {
 			t.Errorf("%+v: got %+v %v", tc, s, err)
 		}
+	}
+	// Both invalid: one error naming both; a valid one is still applied.
+	t.Setenv(EnvSwitch, "")
+	t.Setenv(EnvTTL, "soon")
+	t.Setenv(EnvMaxEntries, "many")
+	if _, err := SettingsFromEnv(); err == nil || !strings.Contains(err.Error(), EnvTTL) || !strings.Contains(err.Error(), EnvMaxEntries) {
+		t.Errorf("both invalid: %v", err)
+	}
+	t.Setenv(EnvMaxEntries, "10")
+	if s, err := SettingsFromEnv(); err == nil || s.MaxEntries != 10 || s.TTL != DefaultTTL {
+		t.Errorf("one invalid: %+v %v", s, err)
 	}
 	if FormatTTL(7*24*time.Hour) != "7d" || FormatTTL(72*time.Hour) != "3d" || FormatTTL(90*time.Minute) != "1h30m0s" {
 		t.Error("FormatTTL")
@@ -151,6 +165,8 @@ func TestComplete(t *testing.T) {
 		{"other author only", `{"data":{"id":"1","author_id":"9"},"includes":{"users":[{"id":"8"}]}}`, false},
 		{"reply", `{"data":{"id":"1","author_id":"9","referenced_posts":[{"type":"replied_to","id":"2"}]},"includes":{"users":[{"id":"9"}]}}`, false},
 		{"legacy quote", `{"data":{"id":"1","author_id":"9","referenced_tweets":[{"type":"quoted","id":"2"}]},"includes":{"users":[{"id":"9"}]}}`, false},
+		{"reply by in_reply_to_user_id only", `{"data":{"id":"1","author_id":"9","in_reply_to_user_id":"8"},"includes":{"users":[{"id":"9"}]}}`, false},
+		{"empty in_reply_to_user_id", `{"data":{"id":"1","author_id":"9","in_reply_to_user_id":""},"includes":{"users":[{"id":"9"}]}}`, true},
 		{"media", `{"data":{"id":"1","author_id":"9","attachments":{"media_keys":["3_1"]}},"includes":{"users":[{"id":"9"}]}}`, false},
 	} {
 		if got := Complete(decode(t, tc.payload)); got != tc.want {
@@ -577,5 +593,163 @@ func TestSavedReadRewriteFailureStillHits(t *testing.T) {
 	}
 	if e := rawEntry(t, c, "1"); e["billed_day"] != "2026-12-20" {
 		t.Errorf("entry changed: %v", e["billed_day"])
+	}
+	// The rewrite failed, so no saved read was counted, and the next hit
+	// that day (rewrite failing again) does not count one either.
+	clk.now = t0.Add(25 * time.Hour)
+	if _, ok := c.Lookup("1"); !ok {
+		t.Fatal("second hit not served")
+	}
+	if s := c.ReadStats(); s.ReadHits != 2 || s.SavedReads != 0 {
+		t.Errorf("stats after two failed rewrites: %+v", s)
+	}
+}
+
+// A list response that includes a post with a fresh read entry was charged
+// today, so the read entry's billed_day moves to today: a read hit later
+// that day saves nothing, one on the next day saves one.
+func TestListRebillsFreshReadEntry(t *testing.T) {
+	c, clk, errs := newCache(t, Settings{})
+	clk.now = at(20, 10, 0)
+	c.PutRead("1", readPayload("1"))
+	clk.now = at(21, 9, 0)
+	if n := c.PutList("bookmarks", listPayload("1")); n != 0 {
+		t.Fatalf("read entry replaced (%d written)", n)
+	}
+	e := rawEntry(t, c, "1")
+	if e["billed_day"] != "2026-12-21" || e["shape"] != "read" || e["fetched_at"] != "2026-12-20T10:00:00Z" {
+		t.Errorf("entry = %v", e)
+	}
+	fi, _ := os.Stat(filepath.Join(c.postsDir(), "1.json"))
+	if !fi.ModTime().Equal(at(20, 10, 0)) {
+		t.Errorf("the rebill changed recency: %v", fi.ModTime())
+	}
+	clk.now = at(21, 15, 0)
+	if s := lookupStats(t, c, "1"); s.SavedReads != 0 || s.Writes != 1 {
+		t.Errorf("hit on the list's day: %+v", s)
+	}
+	clk.now = at(22, 8, 0)
+	if s := lookupStats(t, c, "1"); s.SavedReads != 1 {
+		t.Errorf("hit the next day: %+v", s)
+	}
+	// A list on the read entry's own billed day rewrites nothing.
+	b1, _ := os.ReadFile(filepath.Join(c.postsDir(), "1.json"))
+	c.PutList("timeline", listPayload("1"))
+	if b2, _ := os.ReadFile(filepath.Join(c.postsDir(), "1.json")); string(b1) != string(b2) {
+		t.Error("same-day list rewrote the entry")
+	}
+	if len(*errs) != 0 {
+		t.Errorf("errors: %v", *errs)
+	}
+}
+
+// A full clear removes symlinks (not their targets) and stray temp files
+// in posts/ and cache/; it never removes or enters a directory, and
+// --expired leaves them alone.
+func TestClearRemovesSymlinksAndTempFiles(t *testing.T) {
+	c, _, _ := newCache(t, Settings{})
+	c.PutRead("1", readPayload("1"))
+	outside := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(outside, []byte(`{"v":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	posts := c.postsDir()
+	for _, l := range []string{"5.json", "link"} {
+		if err := os.Symlink(outside, filepath.Join(posts, l)); err != nil {
+			t.Skipf("no symlinks here: %v", err)
+		}
+	}
+	if err := os.Symlink(c.Dir(), filepath.Join(posts, "6.json")); err != nil { // a link to a directory
+		t.Fatal(err)
+	}
+	for _, f := range []string{filepath.Join(posts, ".tmp-123"), filepath.Join(c.Dir(), ".tmp-456")} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keepDir := filepath.Join(posts, ".tmp-dir")
+	if err := os.MkdirAll(filepath.Join(keepDir, "inner"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keepDir, "inner", "7.json"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := c.Clear(true, false); err != nil || n != 0 {
+		t.Errorf("--expired: %d %v", n, err)
+	}
+	if _, err := os.Lstat(filepath.Join(posts, "5.json")); err != nil {
+		t.Error("--expired removed a symlink")
+	}
+	if n, err := c.Clear(false, true); err != nil || n != 1 {
+		t.Errorf("dry run: %d %v", n, err)
+	}
+	if _, err := os.Lstat(filepath.Join(posts, ".tmp-123")); err != nil {
+		t.Error("dry run removed a temp file")
+	}
+
+	if n, err := c.Clear(false, false); err != nil || n != 1 {
+		t.Errorf("clear: %d %v", n, err)
+	}
+	des, _ := os.ReadDir(posts)
+	var left []string
+	for _, de := range des {
+		left = append(left, de.Name())
+	}
+	if strings.Join(left, ",") != ".tmp-dir" {
+		t.Errorf("left in posts/: %v", left)
+	}
+	if _, err := os.Stat(filepath.Join(keepDir, "inner", "7.json")); err != nil {
+		t.Error("clear entered a directory")
+	}
+	if _, err := os.Stat(filepath.Join(c.Dir(), ".tmp-456")); !errors.Is(err, fs.ErrNotExist) {
+		t.Error("temp file in cache/ kept")
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != `{"v":1}` {
+		t.Errorf("symlink target changed: %q %v", b, err)
+	}
+	if _, err := os.Stat(c.Dir()); err != nil {
+		t.Error("cache directory removed")
+	}
+}
+
+// An entry fetched more than 5 minutes ahead of the cache clock would
+// never expire: it is a miss and the next write replaces it.
+func TestFutureFetchedAtIsAMiss(t *testing.T) {
+	for _, tc := range []struct {
+		ahead time.Duration
+		hit   bool
+	}{
+		{4 * time.Minute, true},
+		{5 * time.Minute, true},
+		{6 * time.Minute, false},
+		{30 * 24 * time.Hour, false},
+	} {
+		c, clk, _ := newCache(t, Settings{})
+		clk.now = t0.Add(tc.ahead)
+		c.PutRead("1", readPayload("1")) // fetched_at = t0 + ahead
+		clk.now = t0
+		if _, ok := c.Lookup("1"); ok != tc.hit {
+			t.Errorf("%v ahead: hit = %v, want %v", tc.ahead, ok, tc.hit)
+		}
+		if tc.hit {
+			continue
+		}
+		// Not fresh, so a list write replaces it and clear --expired removes it.
+		if n := c.PutList("timeline", listPayload("1")); n != 1 {
+			t.Errorf("%v ahead: future entry not replaced", tc.ahead)
+		}
+		if e := rawEntry(t, c, "1"); e["fetched_at"] != "2026-12-20T10:30:00Z" || e["shape"] != "list" {
+			t.Errorf("%v ahead: entry = %v", tc.ahead, e)
+		}
+		clk.now = t0.Add(tc.ahead)
+		c.PutRead("2", readPayload("2"))
+		clk.now = t0
+		if s, _ := c.Summarize(); s.Expired != 1 {
+			t.Errorf("%v ahead: summary %+v", tc.ahead, s)
+		}
+		if n, _ := c.Clear(true, false); n != 1 {
+			t.Errorf("%v ahead: clear --expired removed %d", tc.ahead, n)
+		}
 	}
 }

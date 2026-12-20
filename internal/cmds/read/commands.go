@@ -27,6 +27,10 @@ import (
 // Fields and expansions, in the spec's (new) names. The API accepts the
 // legacy names too and answers in the style that was asked for; the
 // renderers read both spellings.
+//
+// The post cache stores what these sets return. If you change any of the
+// read* or list* sets below, bump postcache.Version (old entries then read
+// as misses) and update TestCacheFieldSetsPinned.
 const (
 	// listPostFields serve every list of posts: enough to show author,
 	// time, metrics, kind (reply/quote/repost) and the full text. They
@@ -233,10 +237,7 @@ func isoTime(flag, s string) (string, error) {
 // runList is the body shared by timeline, mentions, likes and search.
 // source names the command in the post cache.
 func runList(ctx context.Context, a *app.App, source, op string, in app.CallInput, limit int, title func(map[string]any) string) error {
-	pc, err := a.PostCache() // before the request: a bad setting fails before anything is billed
-	if err != nil {
-		return err
-	}
+	pc := a.PostCache()
 	in.QuietNextToken = !a.Opts.JSON // the markdown footer names the token
 	payload, err := a.Paginate(ctx, op, in, limit, pagesFor(limit))
 	if err != nil {

@@ -85,11 +85,12 @@ type App struct {
 	regSet    bool
 	state     *State
 
-	cacheMu    sync.Mutex
-	cache      *postcache.Cache
-	cacheErr   error
-	cacheSet   bool
-	cacheNoted atomic.Bool
+	cacheMu     sync.Mutex
+	cache       *postcache.Cache
+	cacheErr    error // invalid cache variables, for the warning
+	cacheSet    bool
+	cacheNoted  atomic.Bool
+	cacheWarned atomic.Bool
 
 	warnMu   sync.Mutex
 	warnings []string

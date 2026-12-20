@@ -204,7 +204,7 @@ xcli api POST /2/tweets --set text="hello" --dry-run
 
 ## Curated commands
 
-Read commands print markdown by default and the raw payload with `--json`. Write commands print one compact JSON object. References: a post is an x.com or twitter.com status URL or a numeric id; a user is `me`, `@handle`, `handle` or a numeric id.
+Read commands print markdown by default and the raw payload with `--json`. Since this version, the `--json` output and the `--dry-run` request of the list commands (`bookmarks`, `timeline`, `mentions`, `likes`, `search`, and the `read --thread` search) carry three more post fields (`conversation_id`, `attachments`, `article`) and the users' `verified`, with or without the [post cache](#cache). Write commands print one compact JSON object. References: a post is an x.com or twitter.com status URL or a numeric id; a user is `me`, `@handle`, `handle` or a numeric id.
 
 | Command | What it does |
 |---|---|
@@ -305,9 +305,11 @@ X bills reads per resource from a prepaid credit balance. Prices vary by endpoin
 - **What a list copy can serve:** list commands request the same post and user fields as `read`, but not its expansions (each expanded object is billed). So a listed post is served to `read` only when it is plain: no reply, quote or repost, no media, and its author is present. Any other post is read from the API once, and that response is cached.
 - **Where:** `$XCLI_HOME/cache/posts/<post id>.json`, one file per post (directory 0700, files 0600), and counters in `$XCLI_HOME/cache/stats.json`.
 - **What counts as saved:** `cache stats` shows every read hit, and the saved reads among them: hits on a later UTC day than the post was last charged, at most one per post per day. Its `estimated_saved_usd` is saved reads x the measured $0.019, an estimate.
-- **How long:** 7 days from when the post was fetched (`XCLI_CACHE_TTL`: a Go duration such as `72h`, or days such as `3d`). At most 5,000 posts (`XCLI_CACHE_MAX_ENTRIES`); the least recently used go first. `XCLI_CACHE=off` turns the cache off completely. An invalid value is a usage error.
+- **How long:** 7 days from when the post was fetched (`XCLI_CACHE_TTL`: a Go duration such as `72h`, or days such as `3d`). At most 5,000 posts (`XCLI_CACHE_MAX_ENTRIES`); the least recently used go first. `XCLI_CACHE=off` turns the cache off completely. An invalid `XCLI_CACHE_TTL` or `XCLI_CACHE_MAX_ENTRIES` is never an error: it prints one warning, and the command runs without the cache, as with `XCLI_CACHE=off` (`cache stats` and `cache clear` warn and use the default instead, so they always work).
 - **What you see:** a cached copy ends with `_Cached copy fetched <time>; metrics are as of then. Pass --no-cache for a fresh read._`; with `--json` it has `"cached": true` and `"fetched_at"` (a response from the API has neither). `--verbose` notes it on stderr. `read --no-cache` skips the lookup, calls the API and refreshes the copy. The `--thread` search is always live.
-- **Staleness:** metrics in a cached copy are as old as its `fetched_at`, and a post deleted or edited on X can still be served until its copy expires. `xcli delete` removes its own post's copy, and a `read` that finds a post gone removes it too.
+- **Staleness:** metrics in a cached copy are as old as its `fetched_at`, and a post deleted or edited on X can still be served until its copy expires. `xcli delete` removes its own post's copy, and a `read` that finds a post gone removes it too. A copy whose `fetched_at` is more than 5 minutes in the future (a clock that was wrong) is not served.
+- **One cache per machine user, not per X account:** after you switch accounts, a copy fetched by the previous account (for example a post from a protected account it follows) can still be served until it expires. Run `xcli cache clear` after switching.
+- **Output change, with or without the cache:** since this version the `--json` output and the `--dry-run` request of `bookmarks`, `timeline`, `mentions`, `likes`, `search` and the `read --thread` search carry three more post fields (`conversation_id`, `attachments`, `article`) and the users' `verified`. Their markdown is unchanged.
 - `--dry-run` and `xcli preview` neither read nor write the cache, so they print the same request as without it. `xcli call`, `xcli api` and the generated commands never use it.
 
 ```bash

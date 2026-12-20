@@ -32,6 +32,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -40,12 +41,15 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/omriariav/xcli/internal/xerr"
 )
 
 const (
 	// Version is the entry format version; an entry with another is a miss.
+	// Bump it whenever the field sets of `read` or of the list commands
+	// change (internal/cmds/read: readPostFields, readExpansions,
+	// readUserFields, readMediaFields, listPostFields, listExpansions,
+	// listUserFields), so entries fetched with the old fields stop being
+	// served; TestCacheFieldSetsPinned there fails until you do.
 	Version = 1
 	// ShapeRead and ShapeList are the two kinds of entry.
 	ShapeRead = "read"
@@ -64,6 +68,11 @@ const (
 
 	// maxIDLen bounds a post id: snowflakes fit in 19 digits.
 	maxIDLen = 20
+
+	// maxSkew is how far fetched_at may be ahead of the cache clock. An
+	// entry further in the future (a clock that was wrong, or moved back)
+	// would never expire, so it is a miss and is replaced on the next write.
+	maxSkew = 5 * time.Minute
 )
 
 // Settings are the cache's configuration.
@@ -76,26 +85,33 @@ type Settings struct {
 // SettingsFromEnv reads XCLI_CACHE (off disables the cache; then nothing
 // else is read), XCLI_CACHE_TTL (a Go duration such as 72h, or days such
 // as 7d) and XCLI_CACHE_MAX_ENTRIES (a positive integer). An invalid value
-// is a usage error naming the variable.
+// is left at its default and described in the error, which names every
+// invalid variable, its value and the accepted forms. The caller decides
+// what an invalid setting means (xcli: reads and lists run without the
+// cache; cache stats and clear use the defaults).
 func SettingsFromEnv() (Settings, error) {
 	s := Settings{Enabled: true, TTL: DefaultTTL, MaxEntries: DefaultMaxEntries}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv(EnvSwitch)), "off") {
 		s.Enabled = false
 		return s, nil
 	}
+	var bad []string
 	if v := strings.TrimSpace(os.Getenv(EnvTTL)); v != "" {
-		d, err := ParseTTL(v)
-		if err != nil {
-			return s, xerr.Usagef("%s=%q is not a valid cache lifetime: use a positive Go duration such as 72h, or days such as 7d", EnvTTL, v)
+		if d, err := ParseTTL(v); err != nil {
+			bad = append(bad, fmt.Sprintf("%s=%q is not valid (use a positive Go duration such as 72h, or whole days such as 7d)", EnvTTL, v))
+		} else {
+			s.TTL = d
 		}
-		s.TTL = d
 	}
 	if v := strings.TrimSpace(os.Getenv(EnvMaxEntries)); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			return s, xerr.Usagef("%s=%q is not a valid bound: use a positive whole number of entries such as 5000", EnvMaxEntries, v)
+		if n, err := strconv.Atoi(v); err != nil || n < 1 {
+			bad = append(bad, fmt.Sprintf("%s=%q is not valid (use a positive whole number such as 5000)", EnvMaxEntries, v))
+		} else {
+			s.MaxEntries = n
 		}
-		s.MaxEntries = n
+	}
+	if len(bad) > 0 {
+		return s, errors.New(strings.Join(bad, "; "))
 	}
 	return s, nil
 }
@@ -280,7 +296,12 @@ func decodeEntry(id string, b []byte) (*Hit, bool) {
 	return &Hit{ID: id, Shape: e.Shape, Source: e.Source, FetchedAt: at.UTC(), Payload: payload, BilledDay: billed, raw: e}, true
 }
 
-func (c *Cache) fresh(at time.Time) bool { return c.now().Before(at.Add(c.set.TTL)) }
+// fresh reports whether an entry fetched at at can be served now: not
+// expired, and not more than maxSkew in the future.
+func (c *Cache) fresh(at time.Time) bool {
+	now := c.now()
+	return now.Before(at.Add(c.set.TTL)) && !at.After(now.Add(maxSkew))
+}
 
 // Lookup returns the entry of id when it can be served in place of a
 // `read`: fresh, and either shape read or a Complete list entry. A hit
@@ -299,15 +320,13 @@ func (c *Cache) Lookup(id string) (*Hit, bool) {
 		p, _ := c.entryPath(id)
 		var saved int64
 		if today := day(now); today > h.BilledDay {
-			saved = 1
-			e := h.raw
-			e.BilledDay = today
-			data, err := marshal(e)
-			if err == nil {
-				err = writeAtomic(p, data)
+			// Count the saved read only once billed_day says so; if the
+			// rewrite fails, the next hit today would count it again.
+			if err := c.rebill(h, today); err != nil {
+				c.fail(err)
+			} else {
+				saved = 1
 			}
-			c.fail(err)
-			h.BilledDay = today
 		}
 		c.fail(os.Chtimes(p, now, now))
 		c.bump(Stats{ReadHits: 1, SavedReads: saved})
@@ -315,6 +334,35 @@ func (c *Cache) Lookup(id string) (*Hit, bool) {
 	}
 	c.bump(Stats{ReadMisses: 1})
 	return nil, false
+}
+
+// rebill rewrites h's entry with billed_day = today and nothing else
+// changed (fetched_at, payload and the rest stay as stored). It is not a
+// write in the counters and does not change recency by itself.
+func (c *Cache) rebill(h *Hit, today string) error {
+	p, ok := c.entryPath(h.ID)
+	if !ok {
+		return nil
+	}
+	e := h.raw
+	e.BilledDay = today
+	data, err := marshal(e)
+	if err != nil {
+		return err
+	}
+	var mod time.Time
+	if fi, err := os.Stat(p); err == nil {
+		mod = fi.ModTime()
+	}
+	if err := writeAtomic(p, data); err != nil {
+		return err
+	}
+	h.BilledDay = today
+	h.raw = e
+	if !mod.IsZero() {
+		return os.Chtimes(p, mod, mod) // keep the entry's recency
+	}
+	return nil
 }
 
 // Complete reports whether a list-shape payload renders as `read` would:
@@ -326,6 +374,9 @@ func Complete(payload map[string]any) bool {
 	post, _ := payload["data"].(map[string]any)
 	if post == nil {
 		return false
+	}
+	if to, _ := post["in_reply_to_user_id"].(string); to != "" {
+		return false // a reply, even without its referenced post
 	}
 	for _, k := range []string{"referenced_posts", "referenced_tweets"} {
 		if refs, _ := post[k].([]any); len(refs) > 0 {
@@ -395,6 +446,11 @@ func (c *Cache) PutList(source string, payload map[string]any) int {
 			continue // an id-only object (bookmark folders) is not a post to keep
 		}
 		if h, ok := c.load(id); ok && h.Shape == ShapeRead && c.fresh(h.FetchedAt) {
+			// The richer read entry stays. This list response was charged
+			// today, so a read hit later today must not count as saved.
+			if today := day(c.now()); today > h.BilledDay {
+				c.fail(c.rebill(h, today))
+			}
 			continue
 		}
 		p := map[string]any{"data": post}
@@ -641,10 +697,12 @@ func (c *Cache) Summarize() (Summary, error) {
 	return s, nil
 }
 
-// Clear removes entries and returns how many. expiredOnly removes only
-// expired and unreadable entries and keeps the counters; otherwise every
-// entry, any leftover temp file and stats.json go. dryRun counts without
-// removing anything.
+// Clear removes entries and returns how many (regular entry files only).
+// expiredOnly removes only expired and unreadable entries and keeps the
+// counters; otherwise every entry, every symlink in posts/ (the link, not
+// its target), leftover .tmp-* files in posts/ and cache/, and stats.json
+// go. Directories are never removed or entered, and nothing outside the
+// cache directory is touched. dryRun counts without removing anything.
 func (c *Cache) Clear(expiredOnly, dryRun bool) (int, error) {
 	des, err := os.ReadDir(c.postsDir())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -652,16 +710,23 @@ func (c *Cache) Clear(expiredOnly, dryRun bool) (int, error) {
 	}
 	n := 0
 	var first error
+	keep := func(err error) {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && first == nil {
+			first = err
+		}
+	}
+	full := !expiredOnly && !dryRun
 	for _, de := range des {
 		name := de.Name()
 		id, isEntry := entryID(name)
-		if !isEntry {
-			if !expiredOnly && !dryRun && strings.HasPrefix(name, ".tmp-") {
-				_ = os.Remove(filepath.Join(c.postsDir(), name))
-			}
+		// A full clear also removes what the cache could otherwise read
+		// or trip over: symlinks (the link only, never its target) and
+		// leftover temp files. Directories are never removed or entered.
+		if full && (de.Type()&fs.ModeSymlink != 0 || (!isEntry && strings.HasPrefix(name, ".tmp-") && !de.IsDir())) {
+			keep(os.Remove(filepath.Join(c.postsDir(), name)))
 			continue
 		}
-		if !de.Type().IsRegular() {
+		if !isEntry || !de.Type().IsRegular() {
 			continue
 		}
 		if expiredOnly {
@@ -674,16 +739,22 @@ func (c *Cache) Clear(expiredOnly, dryRun bool) (int, error) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(c.postsDir(), name)); err != nil {
-			if !errors.Is(err, fs.ErrNotExist) && first == nil {
-				first = err
-			}
+			keep(err)
 			continue
 		}
 		n++
 	}
-	if !expiredOnly && !dryRun {
-		if err := os.Remove(c.statsPath()); err != nil && !errors.Is(err, fs.ErrNotExist) && first == nil {
-			first = err
+	if full {
+		keep(os.Remove(c.statsPath()))
+		// Leftover temp files of stats.json writes, directly in cache/.
+		top, err := os.ReadDir(c.dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			keep(err)
+		}
+		for _, de := range top {
+			if strings.HasPrefix(de.Name(), ".tmp-") && !de.IsDir() {
+				keep(os.Remove(filepath.Join(c.dir, de.Name())))
+			}
 		}
 	}
 	return n, first

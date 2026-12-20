@@ -135,18 +135,15 @@ func (r *bookmarkRun) title() string {
 
 // cache returns the post cache for this run: nil for a folder (the API
 // returns post ids only there), or when the cache is off.
-func (r *bookmarkRun) cache() (*postcache.Cache, error) {
+func (r *bookmarkRun) cache() *postcache.Cache {
 	if r.folder != "" {
-		return nil, nil
+		return nil
 	}
 	return r.a.PostCache()
 }
 
 func (r *bookmarkRun) runPlain(c *cobra.Command, token string) error {
-	pc, err := r.cache()
-	if err != nil {
-		return err
-	}
+	pc := r.cache()
 	payload, err := r.a.Paginate(c.Context(), r.op(), r.input(token, 0), r.limit, pagesFor(r.limit))
 	if err != nil {
 		return err
@@ -157,10 +154,7 @@ func (r *bookmarkRun) runPlain(c *cobra.Command, token string) error {
 
 func (r *bookmarkRun) runNew(c *cobra.Command, peek bool) error {
 	a, ctx := r.a, c.Context()
-	pc, err := r.cache()
-	if err != nil {
-		return err
-	}
+	pc := r.cache()
 	var seen []string
 	have := a.State().Get(r.key(), &seen)
 

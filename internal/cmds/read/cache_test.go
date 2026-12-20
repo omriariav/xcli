@@ -12,6 +12,7 @@ import (
 
 	"github.com/omriariav/xcli/internal/app"
 	"github.com/omriariav/xcli/internal/apptest"
+	"github.com/omriariav/xcli/internal/postcache"
 	"github.com/omriariav/xcli/internal/xerr"
 )
 
@@ -205,6 +206,60 @@ func TestCacheSavedReadAcrossMidnight(t *testing.T) {
 	}
 }
 
+// A post read on day 1 and listed by bookmarks on day 2 was charged on
+// day 2: a cached read that day saves nothing, one on day 3 saves one.
+func TestCacheListOnLaterDayRebills(t *testing.T) {
+	env, now := cacheEnv(t)
+	*now = time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	env.Fake.PushJSON(200, readJSON)
+	if err := run(env, "read", "20"); err != nil {
+		t.Fatal(err)
+	}
+	*now = time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)
+	pushMe(env)
+	env.Fake.PushJSON(200, listJSON)
+	if err := run(env, "bookmarks"); err != nil {
+		t.Fatal(err)
+	}
+	*now = time.Date(2026, 12, 21, 18, 0, 0, 0, time.UTC)
+	if err := run(env, "read", "20"); err != nil {
+		t.Fatal(err)
+	}
+	if s := stats(t, env); s["read_hits"] != 1.0 || s["saved_reads"] != 0.0 {
+		t.Errorf("day 2: %v", s)
+	}
+	*now = time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	if err := run(env, "read", "20"); err != nil {
+		t.Fatal(err)
+	}
+	if s := stats(t, env); s["read_hits"] != 2.0 || s["saved_reads"] != 1.0 {
+		t.Errorf("day 3: %v", s)
+	}
+	if env.Fake.Calls() != 3 { // read, getUsersMe, bookmarks
+		t.Errorf("calls = %d", env.Fake.Calls())
+	}
+}
+
+// TestCacheFieldSetsPinned ties the field sets to the cache entry version:
+// cached entries hold what these sets returned, so changing one without
+// bumping postcache.Version would keep serving old-shape entries.
+func TestCacheFieldSetsPinned(t *testing.T) {
+	const wantVersion = 1
+	for name, c := range map[string]struct{ got, want string }{
+		"readPostFields":  {readPostFields, "created_at,author_id,public_metrics,conversation_id,referenced_posts,entities,attachments,article,note_post"},
+		"readExpansions":  {readExpansions, "author_id,referenced_posts.id,referenced_posts.id.author_id,in_reply_to_user_id,attachments.media_keys"},
+		"readUserFields":  {readUserFields, "username,name,verified"},
+		"readMediaFields": {readMediaFields, "type,url,preview_image_url,alt_text"},
+		"listPostFields":  {listPostFields, "created_at,author_id,public_metrics,referenced_posts,note_post,entities,conversation_id,attachments,article"},
+		"listExpansions":  {listExpansions, "author_id"},
+		"listUserFields":  {listUserFields, "username,name,verified"},
+	} {
+		if c.got != c.want || postcache.Version != wantVersion {
+			t.Errorf("%s = %q (postcache.Version %d): these field sets changed, so bump postcache.Version (old entries then read as misses) and update this test", name, c.got, postcache.Version)
+		}
+	}
+}
+
 // 2. --no-cache calls the API and refreshes the entry.
 func TestCacheNoCache(t *testing.T) {
 	env, now := cacheEnv(t)
@@ -272,18 +327,60 @@ func TestCacheExpiry(t *testing.T) {
 			}
 		})
 	}
-	for _, bad := range []string{"soon", "0", "-2h", "7days"} {
-		env, _ := cacheEnv(t)
-		t.Setenv("XCLI_CACHE_TTL", bad)
-		for _, args := range [][]string{{"read", "20"}, {"search", "x"}, {"bookmarks"}} {
-			err := run(env, args...)
-			if xerr.ExitCode(err) != 2 || !strings.Contains(err.Error(), "XCLI_CACHE_TTL") {
-				t.Errorf("%s %v: err = %v", bad, args, err)
+}
+
+// An invalid XCLI_CACHE_TTL or XCLI_CACHE_MAX_ENTRIES never fails a
+// command: one warning per process, then the command runs as with
+// XCLI_CACHE=off (no lookup, no write, no counter).
+func TestCacheInvalidSettingRunsWithoutCache(t *testing.T) {
+	live := liveRead(t)
+	for _, tc := range []struct{ name, value string }{
+		{"XCLI_CACHE_TTL", "soon"}, {"XCLI_CACHE_TTL", "0"}, {"XCLI_CACHE_TTL", "-2h"}, {"XCLI_CACHE_TTL", "7days"},
+		{"XCLI_CACHE_MAX_ENTRIES", "zero"}, {"XCLI_CACHE_MAX_ENTRIES", "-1"},
+	} {
+		t.Run(tc.name+"="+tc.value, func(t *testing.T) {
+			// A fresh copy of post 20 exists.
+			seedEnv, _ := cacheEnv(t)
+			seedEnv.Fake.PushJSON(200, readJSON)
+			if err := run(seedEnv, "read", "20"); err != nil {
+				t.Fatal(err)
 			}
-		}
-		if env.Fake.Calls() != 0 {
-			t.Errorf("%s: %d requests with an invalid setting", bad, env.Fake.Calls())
-		}
+			p := filepath.Join(cacheDir(seedEnv), "posts", "20.json")
+			entryBefore, _ := os.ReadFile(p)
+			statsBefore, _ := os.ReadFile(filepath.Join(cacheDir(seedEnv), "stats.json"))
+
+			env, _ := cacheEnv(t)
+			env.App.Home = seedEnv.Home
+			t.Setenv(tc.name, tc.value)
+			env.Fake.PushJSON(200, readJSON)
+			if err := run(env, "read", "20"); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			if env.Fake.Calls() != 1 || env.Out.String() != live {
+				t.Errorf("not run as with the cache off: calls %d\n%s", env.Fake.Calls(), env.Out.String())
+			}
+			env.Fake.PushJSON(200, `{"data":[`+strings.Replace(plainPost, `"id":"20"`, `"id":"21"`, 1)+`],"includes":{"users":[`+jack+`]}}`)
+			if err := run(env, "search", "x"); err != nil {
+				t.Fatal(err)
+			}
+			pushMe(env)
+			env.Fake.PushJSON(200, listJSON)
+			if err := run(env, "bookmarks"); err != nil {
+				t.Fatal(err)
+			}
+			warn := `warning: ` + tc.name + `="` + tc.value + `" is not valid`
+			if n := strings.Count(env.ErrOut.String(), warn); n != 1 || !strings.Contains(env.ErrOut.String(), "running without the post cache") {
+				t.Errorf("%d warnings:\n%s", n, env.ErrOut.String())
+			}
+			if hasEntry(env, "21") {
+				t.Error("list written with an invalid setting")
+			}
+			entryAfter, _ := os.ReadFile(p)
+			statsAfter, _ := os.ReadFile(filepath.Join(cacheDir(seedEnv), "stats.json"))
+			if string(entryAfter) != string(entryBefore) || string(statsAfter) != string(statsBefore) {
+				t.Error("cache written or counted with an invalid setting")
+			}
+		})
 	}
 }
 
@@ -489,6 +586,9 @@ func TestCacheDryRun(t *testing.T) {
 		}
 	}
 	noCacheDir(t, env, "dry run")
+	if strings.Contains(env.ErrOut.String(), "XCLI_CACHE_TTL") {
+		t.Errorf("dry run warned about a cache variable: %s", env.ErrOut.String())
+	}
 	t.Setenv("XCLI_CACHE_TTL", "")
 
 	// With a fresh entry present.
@@ -635,14 +735,6 @@ func TestCacheEvictionBound(t *testing.T) {
 	// id goes next.
 	if strings.Join(names, ",") != "2.json,3.json" {
 		t.Errorf("after eviction: %v", names)
-	}
-	if t.Failed() {
-		return
-	}
-	env3 := apptest.NewApp(t)
-	t.Setenv("XCLI_CACHE_MAX_ENTRIES", "zero")
-	if err := run(env3, "read", "20"); xerr.ExitCode(err) != 2 || !strings.Contains(err.Error(), "XCLI_CACHE_MAX_ENTRIES") || env3.Fake.Calls() != 0 {
-		t.Errorf("invalid bound: %v (calls %d)", err, env3.Fake.Calls())
 	}
 }
 

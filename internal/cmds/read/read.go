@@ -47,8 +47,10 @@ repost or media; one listed by an owned read (your bookmarks, mentions,
 likes or posts) avoids the standard read price. A cached copy ends with a
 line saying when it was fetched (its metrics are as of then); with --json
 it has "cached": true and "fetched_at". --no-cache skips the lookup, calls
-the API and refreshes the copy. XCLI_CACHE=off turns the cache off. The
---thread search is always live. See xcli cache stats.`,
+the API and refreshes the copy. XCLI_CACHE=off turns the cache off; an
+invalid XCLI_CACHE_TTL or XCLI_CACHE_MAX_ENTRIES warns once and the read
+runs without the cache. The --thread search is always live. See xcli
+cache stats.`,
 		Example: "  xcli read https://x.com/jack/status/20\n  xcli read 20 --thread --json\n  xcli read 20 --no-cache",
 		Args:    oneArg("a post URL or numeric id"),
 		RunE: func(c *cobra.Command, args []string) error {
@@ -59,10 +61,7 @@ the API and refreshes the copy. XCLI_CACHE=off turns the cache off. The
 			if err := checkLimit(limit); err != nil {
 				return err
 			}
-			pc, err := a.PostCache() // nil when off, in a dry run or a preview
-			if err != nil {
-				return err
-			}
+			pc := a.PostCache() // nil when off, in a dry run or a preview
 			ctx := c.Context()
 			var payload map[string]any
 			var hit *postcache.Hit

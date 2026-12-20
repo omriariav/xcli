@@ -53,7 +53,11 @@ next UTC day until the copy expires it saves the charge. See xcli read --help.
 Environment: XCLI_CACHE=off turns the cache off; XCLI_CACHE_TTL sets how
 long a post is served (default 7d; e.g. 72h or 3d); XCLI_CACHE_MAX_ENTRIES
 bounds the number of posts kept (default 5000, least recently used go
-first). Neither command needs credentials or the network.`,
+first). An invalid XCLI_CACHE_TTL or XCLI_CACHE_MAX_ENTRIES prints one
+warning: reads and lists then run without the cache, and these commands
+use the default. The cache belongs to the machine user, not to one X
+account: run xcli cache clear after switching accounts. Neither command
+needs credentials or the network.`,
 		Annotations: map[string]string{app.PreviewAnnotation: "false"},
 		Args:        cobra.ArbitraryArgs,
 		RunE: func(c *cobra.Command, args []string) error {
@@ -119,10 +123,7 @@ network needed.`,
 		Args:        noArgs,
 		Annotations: map[string]string{app.PreviewAnnotation: "false"},
 		RunE: func(c *cobra.Command, _ []string) error {
-			pc, err := a.PostCacheAdmin()
-			if err != nil {
-				return err
-			}
+			pc := a.PostCacheAdmin()
 			sum, err := pc.Summarize()
 			if err != nil {
 				return &xerr.Error{Kind: xerr.KindError, Message: "reading the post cache: " + err.Error(), Err: err}
@@ -212,10 +213,7 @@ needed. With --dry-run it only counts. No credentials or network needed.`,
 		Args:        noArgs,
 		Annotations: map[string]string{app.PreviewAnnotation: "false"},
 		RunE: func(c *cobra.Command, _ []string) error {
-			pc, err := a.PostCacheAdmin()
-			if err != nil {
-				return err
-			}
+			pc := a.PostCacheAdmin()
 			dry := a.Opts.DryRun
 			n, err := pc.Clear(expired, dry)
 			if err != nil {

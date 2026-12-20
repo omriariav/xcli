@@ -650,9 +650,9 @@ func TestDelete(t *testing.T) {
 func TestDeleteRemovesCachedPost(t *testing.T) {
 	seed := func(te *testEnv) string {
 		t.Helper()
-		pc, err := te.App.PostCache()
-		if err != nil || pc == nil {
-			t.Fatalf("cache: %v %v", pc, err)
+		pc := te.App.PostCache()
+		if pc == nil {
+			t.Fatal("no cache")
 		}
 		pc.PutRead("123", map[string]any{"data": map[string]any{"id": "123", "text": "hi", "author_id": "1"}})
 		p := filepath.Join(te.Home, "cache", "posts", "123.json")
