@@ -216,7 +216,7 @@ Read commands print markdown by default and the raw payload with `--json`. Write
 | `user <ref>` | Profile card |
 | `whoami` | The authenticated user; refreshes the cached identity |
 | `likes` | Posts a user liked (default: you) |
-| `bookmarks` | Your bookmarks; `--new` shows only what is new since the last `--new` run, `--folder` lists a folder |
+| `bookmarks` | Your bookmarks; `--new` shows only what is new since the last `--new` run, `--folder` lists a folder (`--new` works there too, with its own seen list per folder) |
 | `preview <command>` | Print what a command would send (its `--dry-run` output); never sends or writes anything |
 | `guard claude-code` | Claude Code PreToolUse hook that asks before an xcli write (hidden from `xcli --help`) |
 | `like`, `unlike` | Like or unlike a post |
@@ -325,7 +325,7 @@ Every operation is callable, but some need more than one call or infrastructure 
 - Compliance jobs are a multi-step flow (create the job, upload, poll, download) with no wrapper.
 - Media for posts is covered by `xcli upload` and `post --media`. Chat media upload is a chunked flow (`xcli chat chat-media-upload-initialize`, `-append`, `-finalize`) with no wrapper.
 - The character counter behind `count` and `post` is an approximation of X's. It does not normalise Unicode (NFC), so decomposed text (a letter plus a combining mark) counts higher than on X. Its emoji tables are written by hand: errors mostly count higher, but a joined emoji sequence newer than X's table can count lower. A scheme-less link under a very new top-level domain is counted literally rather than as 23. It is meant never to undercount, with the emoji case as the known exception.
-- `bookmarks --new` has no timestamps to go on: "new" means "not among the last 500 ids seen", kept in `$XCLI_HOME/state.json`. `bookmarks --folder` returns post ids only.
+- `bookmarks --new` has no timestamps to go on: "new" means "not among the last 500 ids seen", kept in `$XCLI_HOME/state.json`. `bookmarks --folder` returns post ids only; `--new` works with `--folder`, and each folder keeps its own seen list (`bookmarks.seen.<folder id>`), separate from the main one.
 - `read --thread` and `search` (without `--archive`) use recent search, which covers only the last 7 days.
 - The spec's enums are incomplete, so validation of field lists is a warning, not a block.
 - Only X hosts receive credentials; `xcli` refuses an absolute URL to any other host.
