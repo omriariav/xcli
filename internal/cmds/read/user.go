@@ -57,13 +57,11 @@ post counts and the pinned post id.`,
 func newWhoami(a *app.App) *cobra.Command {
 	return &cobra.Command{
 		Use:   "whoami",
-		Short: "The authenticated user (id, handle, name); refreshes the cached identity",
-		Long: `One call to getUsersMe, bypassing the cached identity, and then refreshing
-it so that "me" resolves to this account in every other command.`,
+		Short: "The authenticated user (id, handle, name)",
+		Long: `One call to getUsersMe. With stored credentials this refreshes the cached
+identity for "me". OAuth 1.0a environment overrides bypass that cache.`,
 		Args: noArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			// RefreshMe bypasses the cached identity and rewrites it, so
-			// "me" resolves to this account in every other command.
 			_, _, payload, err := a.RefreshMe(c.Context())
 			if err != nil {
 				if payload != nil {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/omriariav/xcli/internal/auth"
 	"github.com/omriariav/xcli/internal/xapi"
 	"github.com/omriariav/xcli/internal/xerr"
 )
@@ -40,18 +41,17 @@ type cachedUser struct {
 }
 
 // Me returns the authenticated user's id and username (GET /2/users/me),
-// cached in state per auth scheme for HandleTTL.
+// cached for HandleTTL only for stored credentials.
 func (a *App) Me(ctx context.Context) (id, username string, err error) {
-	var cu cachedUser
-	if a.State().Get(a.meKey(), &cu) && cu.ID != "" && a.fresh(cu.At) {
+	if cu, ok := a.cachedMe(); ok {
 		return cu.ID, cu.Username, nil
 	}
 	id, username, _, err = a.RefreshMe(ctx)
 	return id, username, err
 }
 
-// RefreshMe always calls GET /2/users/me, updates the cached identity that
-// Me and UserID("me") read, and returns the id, the username and the full
+// RefreshMe always calls GET /2/users/me, updates the cached identity
+// when possible, and returns the id, the username and the full
 // payload (for callers that render it, such as whoami). In a dry run it
 // returns ErrDryRun after printing the preview, and caches nothing.
 func (a *App) RefreshMe(ctx context.Context) (id, username string, payload map[string]any, err error) {
@@ -70,38 +70,64 @@ func (a *App) RefreshMe(ctx context.Context) (id, username string, payload map[s
 		return "", "", payload, e
 	}
 	entry := cachedUser{ID: id, Username: username, At: a.now().Unix()}
-	_ = a.State().Set(a.meKey(), entry)
+	if key := a.meKey(); key != "" {
+		_ = a.State().Set(key, entry)
+	}
 	if username != "" {
 		_ = a.State().Set(handleKey(username), entry)
 	}
 	return id, username, payload, nil
 }
 
-// meKey is the state key of the cached identity: "me:<scheme>" for the
-// scheme getUsersMe would use, so switching credentials does not reuse
-// another account's id; "me" when no scheme resolves.
+func (a *App) cachedMe() (cachedUser, bool) {
+	var cu cachedUser
+	key := a.meKey()
+	ok := key != "" && a.State().Get(key, &cu) && cu.ID != "" && a.fresh(cu.At)
+	return cu, ok
+}
+
+// meKey groups accounts by scheme and credential source. Explicit auth
+// commands invalidate these keys through BeforeCredentialChange. Automatic
+// token refresh and bearer derivation keep them. Environment overrides can
+// change between invocations, so they bypass this cache.
 func (a *App) meKey() string {
 	c, err := a.Client()
 	if err != nil {
-		return "me"
+		return ""
 	}
 	reg, err := a.Registry()
 	if err != nil {
-		return "me"
+		return ""
 	}
 	op, err := reg.Get("getUsersMe")
 	if err != nil {
-		return "me"
+		return ""
 	}
-	auth := a.Opts.Auth
-	if auth == "" {
-		auth = xapi.Auto
+	forced := a.Opts.Auth
+	if forced == "" {
+		forced = xapi.Auto
 	}
-	s, err := resolveScheme(c, op.ID, op.Schemes, op.Scopes, auth)
+	s, err := resolveScheme(c, op.ID, op.Schemes, op.Scopes, forced)
 	if err != nil {
-		return "me"
+		return ""
 	}
-	return "me:" + string(s)
+	st, err := a.Store()
+	if err != nil {
+		return ""
+	}
+	var source string
+	switch s {
+	case xapi.OAuth1:
+		source = st.Source(auth.KeyAccessToken)
+	case xapi.OAuth2:
+		source = st.Source(auth.KeyOAuth2Token)
+	default:
+		return ""
+	}
+	if source == auth.BackendEnv {
+		return ""
+	}
+	return "me:" + string(s) + ":" + source
 }
 
 // UserID resolves "me", "@handle", "handle" or a numeric id to a numeric
@@ -171,8 +197,7 @@ func (a *App) localUserID(ref string) (string, error) {
 	case numericRe.MatchString(ref), IsUserPlaceholder(ref):
 		return ref, nil
 	case strings.EqualFold(ref, "me"):
-		var cu cachedUser
-		if a.State().Get(a.meKey(), &cu) && cu.ID != "" && a.fresh(cu.At) {
+		if cu, ok := a.cachedMe(); ok {
 			return cu.ID, nil
 		}
 		ph := UserPlaceholder("me")

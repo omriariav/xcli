@@ -37,6 +37,9 @@ type Deps struct {
 	JSON      func() bool
 	// Yes reports the global --yes flag (required by `auth logout`).
 	Yes func() bool
+	// BeforeCredentialChange invalidates cached identity before an explicit
+	// change, including changes that may fail partway through.
+	BeforeCredentialChange func() error
 }
 
 // OperationInfo is what auth needs to know about a spec operation.
@@ -114,6 +117,9 @@ func (d Deps) emit(v any, text string) error {
 
 // New returns the `auth` command.
 func New(d Deps) *cobra.Command {
+	if d.BeforeCredentialChange == nil {
+		d.BeforeCredentialChange = func() error { return nil }
+	}
 	root := &cobra.Command{
 		Use:   "auth",
 		Short: "Manage X API credentials (OAuth 1.0a, OAuth 2.0, app-only bearer)",
@@ -462,6 +468,9 @@ X_API_SECRET, X_ACCESS_TOKEN and X_ACCESS_TOKEN_SECRET instead.`,
 					vals[k] = v
 				}
 			}
+			if err := d.BeforeCredentialChange(); err != nil {
+				return err
+			}
 			for _, k := range auth.OAuth1Keys {
 				if err := st.Set(k, vals[k]); err != nil {
 					return err
@@ -598,6 +607,9 @@ Token) from standard input and store it, e.g.
 					return err
 				}
 				how = "derived from the Consumer Key/Secret"
+			}
+			if err := d.BeforeCredentialChange(); err != nil {
+				return err
 			}
 			if err := st.Set(auth.KeyBearerToken, tok); err != nil {
 				return err

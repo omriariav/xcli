@@ -11,8 +11,9 @@ import (
 // `xcli auth status` stays free of spec parsing.
 func newAuthCommand(a *app.App) *cobra.Command {
 	return authcmd.New(authcmd.Deps{
-		Store:  a.Store,
-		Client: a.Client,
+		Store:                  a.Store,
+		Client:                 a.Client,
+		BeforeCredentialChange: func() error { return a.State().ClearIdentity() },
 		Security: func() (string, string, []string) {
 			reg, err := a.Registry()
 			if err != nil {
