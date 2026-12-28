@@ -184,6 +184,9 @@ X_OAUTH2_CLIENT_SECRET.`, strings.Join(auth.MinimalScopes, ", "), auth.DefaultLo
 				if s == "" {
 					return xerr.Usagef("--client-secret-stdin: no secret on stdin")
 				}
+				if err := d.BeforeCredentialChange(); err != nil {
+					return err
+				}
 				if err := st.Set(auth.KeyOAuth2ClientSecret, s); err != nil {
 					return err
 				}
@@ -284,6 +287,9 @@ X_OAUTH2_CLIENT_SECRET.`, strings.Join(auth.MinimalScopes, ", "), auth.DefaultLo
 					fmt.Fprintf(d.errOut(), "warning: the new grant no longer includes previously granted: %s\n", strings.Join(lost, ", "))
 				}
 				res["added"] = auth.MissingFrom(tok.Scope, req.existing)
+			}
+			if err := d.BeforeCredentialChange(); err != nil {
+				return err
 			}
 			if err := st.Set(auth.KeyOAuth2ClientID, clientID); err != nil {
 				return err
@@ -630,6 +636,9 @@ not stored and cannot be removed here.`,
 				return xerr.Confirmationf("%s. Rerun with --yes to remove.", b.String()).
 					With("would_remove", keys).With("would_keep", kept)
 			}
+			// Invalidate before any partial removal, but a broken cache must
+			// never prevent revocation or deletion of stored credentials.
+			cacheErr := d.BeforeCredentialChange()
 			res := map[string]any{"removed": keys, "kept": kept}
 			if o2 || all {
 				revoked, note := revokeOAuth2(cmd.Context(), d, st)
@@ -642,6 +651,16 @@ not stored and cannot be removed here.`,
 				if err := st.Delete(k); err != nil {
 					return err
 				}
+			}
+			if cacheErr != nil {
+				if len(keys) == 0 {
+					return cacheErr
+				}
+				return (&xerr.Error{
+					Kind:    xerr.KindError,
+					Message: "selected stored credentials were removed, but the cached identity was not cleared from state.json",
+					Err:     cacheErr,
+				}).With("removed", keys).With("fix", "Make state.json readable and its directory writable before setting up another account.")
 			}
 			text := "Removed: none (nothing stored)\n"
 			if len(keys) > 0 {

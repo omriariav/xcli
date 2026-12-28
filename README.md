@@ -44,6 +44,16 @@ xcli auth check createUsersBookmark      # can this operation run now? if not, t
 xcli auth logout --oauth2 --yes          # remove one scheme (--oauth1, --oauth2, --bearer, --all); needs --yes
 ```
 
+### Switching accounts
+
+With stored credentials, `xcli` caches your user ID (`me`) for 24 hours in `$XCLI_HOME/state.json`. `auth setup`, `auth login` and `auth bearer` clear cached identities for all schemes before storing credentials. If they cannot clear the cache, they stop before writing. Confirmed `auth logout` also tries to clear the cache. If that fails, it still removes the selected credentials and exits with an error explaining how to repair the cache.
+
+Automatic token refresh and bearer derivation keep the cached identity. If you replace credentials outside `xcli`, run `xcli whoami` to refresh the identity.
+
+With all four OAuth 1.0a keys in the environment, `xcli` bypasses the identity cache for that scheme. Each command that needs `me` (such as `like`, `mentions` or `likes`) makes an extra `GET /2/users/me` request. This read counts toward billing and rate limits. Previews show `{id of me}` without a request.
+
+Handle lookups, bookmark history and [cached posts](#cache) survive an account switch.
+
 ### OAuth 2.0 is granted in small pieces
 
 `auth login` asks for the least it can. The callback URL `http://127.0.0.1:8739/callback` (or your `--port`) must be registered in your app's user authentication settings.
@@ -214,7 +224,7 @@ Read commands print markdown by default and the raw payload with `--json`. Since
 | `mentions` | Posts that mention you |
 | `balance` | API credit balance in USD: prepaid and free parts, each free grant with its expiry (`--json` for the raw payload) |
 | `user <ref>` | Profile card |
-| `whoami` | The authenticated user; refreshes the cached identity |
+| `whoami` | The authenticated user. Refreshes the identity for stored credentials |
 | `likes` | Posts a user liked (default: you) |
 | `bookmarks` | Your bookmarks; `--new` shows only what is new since the last `--new` run, `--folder` lists a folder (`--new` works there too, with its own seen list per folder) |
 | `cache stats` | The local post cache: entries, size, hits and misses, lifetime and bound, estimated savings (no network) |
@@ -308,14 +318,14 @@ X bills reads per resource from a prepaid credit balance. Prices vary by endpoin
 - **How long:** 7 days from when the post was fetched (`XCLI_CACHE_TTL`: a Go duration such as `72h`, or days such as `3d`). At most 5,000 posts (`XCLI_CACHE_MAX_ENTRIES`); the least recently used go first. `XCLI_CACHE=off` turns the cache off completely. An invalid `XCLI_CACHE_TTL` or `XCLI_CACHE_MAX_ENTRIES` is never an error: it prints one warning, and the command runs without the cache, as with `XCLI_CACHE=off` (`cache stats` and `cache clear` warn and use the default instead, so they always work).
 - **What you see:** a cached copy ends with `_Cached copy fetched <time>; metrics are as of then. Pass --no-cache for a fresh read._`; with `--json` it has `"cached": true` and `"fetched_at"` (a response from the API has neither). `--verbose` notes it on stderr. `read --no-cache` skips the lookup, calls the API and refreshes the copy. The `--thread` search is always live.
 - **Staleness:** metrics in a cached copy are as old as its `fetched_at`, and a post deleted or edited on X can still be served until its copy expires. `xcli delete` removes its own post's copy, and a `read` that finds a post gone removes it too. A copy whose `fetched_at` is more than 5 minutes in the future (a clock that was wrong) is not served.
-- **One cache per machine user, not per X account:** after you switch accounts, a copy fetched by the previous account (for example a post from a protected account it follows) can still be served until it expires. Run `xcli cache clear` after switching.
+- **One cache per machine user, not per X account:** after you switch accounts, a copy fetched by the previous account (for example a post from a protected account it follows) can still be served until it expires. Run `xcli cache clear` after switching to remove cached posts and reset the counters. It leaves `state.json` intact, including the cached identity, handle lookups and bookmark history.
 - **Output change, with or without the cache:** since this version the `--json` output and the `--dry-run` request of `bookmarks`, `timeline`, `mentions`, `likes`, `search` and the `read --thread` search carry three more post fields (`conversation_id`, `attachments`, `article`) and the users' `verified`. Their markdown is unchanged.
 - `--dry-run` and `xcli preview` neither read nor write the cache, so they print the same request as without it. `xcli call`, `xcli api` and the generated commands never use it.
 
 ```bash
 xcli cache stats          # entries, size, hits, misses, saved reads, estimated_saved_usd (saved reads x the measured $0.019)
 xcli cache clear --expired
-xcli cache clear          # everything, and the counters; no --yes needed
+xcli cache clear          # all cached posts and counters, no --yes needed
 ```
 
 ## Keeping the spec current
