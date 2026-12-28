@@ -34,6 +34,8 @@ Of the 276 operations, 175 accept OAuth 1.0a or OAuth 2.0 only, 38 accept all th
 
 With `--auth auto` (the default) `xcli` takes the first of oauth1, oauth2, bearer that the operation accepts and that is configured; OAuth 2.0 also needs the granted scopes to cover the operation's. If nothing fits, the error names the schemes the operation accepts, the ones configured, and the fixing command in its `fix` field. `--auth oauth1|oauth2|bearer|none` forces one.
 
+Add `--dry-run` to `auth setup`, `auth login`, `auth bearer` or `auth logout` to preview the change and exit 0. Setup, login and bearer describe the action without prompting, reading stdin or opening a browser. Logout reads the store to list proposed removals, even with `--yes`. These previews send no requests and leave credentials and cached identities unchanged. Add `--json` for a structured preview.
+
 ```bash
 xcli auth setup                          # four OAuth 1.0a keys, hidden prompts (native dialogs on macOS)
 xcli auth bearer                         # derive a bearer token from the stored consumer key and secret
