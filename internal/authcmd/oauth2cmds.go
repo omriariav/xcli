@@ -8,6 +8,7 @@ import (
 	"io"
 	"os/exec"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -160,9 +161,15 @@ Needs the app's OAuth 2.0 Client ID and the callback URL
 http://127.0.0.1:<port>/callback (default port %d) registered in the app's
 "User authentication settings". The client ID is remembered; a confidential
 client's secret can be stored with --client-secret-stdin or
-X_OAUTH2_CLIENT_SECRET.`, strings.Join(auth.MinimalScopes, ", "), auth.DefaultLoginPort),
+X_OAUTH2_CLIENT_SECRET.
+
+--dry-run describes the change and exits 0 without opening a browser,
+starting a callback server, sending a request or storing credentials.`, strings.Join(auth.MinimalScopes, ", "), auth.DefaultLoginPort),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if dryRun(cmd) {
+				return d.preview(cmd, "request OAuth 2.0 authorization and store the granted credentials")
+			}
 			st, err := d.store()
 			if err != nil {
 				return err
@@ -560,9 +567,10 @@ func logoutCmd(d Deps) *cobra.Command {
   --bearer  the stored app-only bearer token
   --all     all of the above plus the OAuth 2.0 client ID and secret
 
-Deleting is destructive: without --yes, xcli prints what would be removed
-and exits with status 3. Values set through X_* environment variables are
-not stored and cannot be removed here.`,
+--dry-run lists the proposed removals and exits 0 without revoking or
+deleting anything, even with --yes. Without either flag, xcli prints what
+would be removed and exits 3. Values set through X_* environment variables
+cannot be removed here.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !o1 && !o2 && !bearer && !all {
@@ -619,18 +627,29 @@ not stored and cannot be removed here.`,
 			if f := cmd.Flags().Lookup("yes"); f != nil && f.Value.String() == "true" {
 				yes = true
 			}
-			if !yes {
+			dry := dryRun(cmd)
+			if !yes || dry {
+				revoke := slices.Contains(keys, auth.KeyOAuth2Token)
 				var b strings.Builder
 				if len(plan) == 0 {
 					b.WriteString("auth logout: nothing stored to remove")
 				} else {
 					b.WriteString("auth logout would remove: " + strings.Join(keys, ", "))
-					if o2 || all {
+					if revoke {
 						b.WriteString(" (and revoke the OAuth 2.0 token at X)")
 					}
 				}
 				if len(kept) > 0 {
 					b.WriteString("; would keep: " + strings.Join(kept, "; "))
+				}
+				if dry {
+					if kept == nil {
+						kept = []string{}
+					}
+					return d.emit(map[string]any{
+						"dry_run": true, "command": "auth logout", "would_remove": keys,
+						"would_keep": kept, "would_revoke": revoke,
+					}, b.String()+"\n")
 				}
 				fmt.Fprintln(d.errOut(), b.String())
 				return xerr.Confirmationf("%s. Rerun with --yes to remove.", b.String()).

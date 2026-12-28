@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -128,6 +129,74 @@ func TestAuthLogoutNeedsYes(t *testing.T) {
 	}
 	if v, _ := e.store.Get(auth.KeyBearerToken); v != "" {
 		t.Error("bearer token still stored")
+	}
+}
+
+func TestAuthDryRunBeforeCredentialAccess(t *testing.T) {
+	for _, args := range [][]string{
+		{"setup"}, {"setup", "--from-env"},
+		{"login"}, {"login", "--client-id", "test", "--client-secret-stdin", "--for", "likes"},
+		{"bearer"}, {"bearer", "--token-stdin"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			e := newEnv(t)
+			e.d.newStore = func() (auth.Store, error) {
+				t.Fatal("dry run opened the credential store")
+				return nil, nil
+			}
+			for _, k := range auth.OAuth1Keys {
+				t.Setenv(auth.EnvVars[k], "fixture-"+k)
+			}
+			r := e.run("fixture-secret\n", append([]string{"auth", "--dry-run", "--json"}, args...)...)
+			if r.code != 0 || r.errOut != "" || e.fake.Calls() != 0 || strings.Contains(r.out, "fixture-") {
+				t.Fatalf("unsafe or unsuccessful dry run (exit %d, %d requests)", r.code, e.fake.Calls())
+			}
+			if m := r.json(t); m["dry_run"] != true || m["command"] != "auth "+args[0] || m["action"] == nil {
+				t.Fatal("missing dry-run plan")
+			}
+		})
+	}
+}
+
+func TestAuthLogoutDryRunPreservesCredentialsAndIdentity(t *testing.T) {
+	e := newEnv(t)
+	values := map[string]string{
+		auth.KeyAPIKey: "fixture-key", auth.KeyOAuth2ClientID: "fixture-client",
+		auth.KeyOAuth2Token: `{"access_token":"fixture-token","refresh_token":"fixture-refresh"}`,
+	}
+	for k, v := range values {
+		e.store.Set(k, v)
+	}
+	e.fake.PushJSON(200, `{"data":{"id":"111","username":"first"}}`)
+	if r := e.run("", "whoami", "--auth", "oauth1"); r.code != 0 {
+		t.Fatal(r.errOut)
+	}
+	path := app.NewState(e.home).Path()
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := e.run("", "--dry-run", "auth", "logout", "--oauth1")
+	if r.code != 0 || r.errOut != "" || !strings.Contains(r.out, "would remove: api_key") {
+		t.Errorf("dry logout without --yes: exit %d", r.code)
+	}
+	r = e.run("", "auth", "logout", "--all", "--yes", "--dry-run", "--json")
+	if r.code != 0 || r.errOut != "" || strings.Contains(r.out, "fixture-") {
+		t.Fatalf("dry logout with --yes: exit %d", r.code)
+	}
+	m := r.json(t)
+	keys, _ := m["would_remove"].([]any)
+	if m["dry_run"] != true || len(keys) != len(values) || m["would_revoke"] != true {
+		t.Fatal("expected a plan to remove the stored keys and revoke OAuth 2.0")
+	}
+	for k, v := range values {
+		if got, _ := e.store.Get(k); got != v {
+			t.Errorf("dry run changed %s", k)
+		}
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(before) || e.fake.Calls() != 1 {
+		t.Fatal("dry run changed state or sent a request")
 	}
 }
 

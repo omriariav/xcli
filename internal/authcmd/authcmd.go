@@ -115,6 +115,19 @@ func (d Deps) emit(v any, text string) error {
 	return err
 }
 
+func dryRun(cmd *cobra.Command) bool {
+	dry, _ := cmd.Flags().GetBool("dry-run")
+	return dry
+}
+
+// Use fixed descriptions only. No prompts, credential reads or login flow
+// are needed to describe a change.
+func (d Deps) preview(cmd *cobra.Command, action string) error {
+	return d.emit(map[string]any{
+		"dry_run": true, "command": "auth " + cmd.Name(), "action": action,
+	}, "Would "+action+".\n")
+}
+
 // New returns the `auth` command.
 func New(d Deps) *cobra.Command {
 	if d.BeforeCredentialChange == nil {
@@ -133,7 +146,10 @@ func New(d Deps) *cobra.Command {
 Credentials live in the OS keychain (service "x-api"), or in
 $XCLI_HOME/credentials.json when no keychain is available; X_* environment
 variables override both. XCLI_CRED_BACKEND=auto|keyring|file|env selects the
-backend.`,
+backend.
+
+For setup, login, bearer and logout, --dry-run previews the change and exits
+0 without sending requests or changing credentials.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error { return cmd.Help() },
 	}
@@ -430,9 +446,17 @@ Read and Write permission.
 On macOS the values are asked for in native hidden dialogs, so they never pass
 through a terminal transcript or an agent's conversation. Elsewhere they are
 read from the terminal without echo. --from-env copies X_API_KEY,
-X_API_SECRET, X_ACCESS_TOKEN and X_ACCESS_TOKEN_SECRET instead.`,
+X_API_SECRET, X_ACCESS_TOKEN and X_ACCESS_TOKEN_SECRET instead.
+
+--dry-run describes the change and exits 0 without prompting or storing keys.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if dryRun(cmd) {
+				if fromEnv {
+					return d.preview(cmd, "copy the four OAuth 1.0a keys from the environment into the credential store")
+				}
+				return d.preview(cmd, "prompt for and store the four OAuth 1.0a keys")
+			}
 			st, err := d.store()
 			if err != nil {
 				return err
@@ -551,9 +575,18 @@ func bearerCmd(d Deps) *cobra.Command {
 Key/Secret (POST /oauth2/token, client_credentials) and store it.
 With --token-stdin, read the token (developer.x.com > your app > Bearer
 Token) from standard input and store it, e.g.
-  pbpaste | xcli auth bearer --token-stdin`,
+  pbpaste | xcli auth bearer --token-stdin
+
+--dry-run describes the change and exits 0 without reading stdin, requesting
+a token or storing one.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if dryRun(cmd) {
+				if fromStdin {
+					return d.preview(cmd, "read an app-only bearer token from stdin and store it")
+				}
+				return d.preview(cmd, "derive and store an app-only bearer token")
+			}
 			st, err := d.store()
 			if err != nil {
 				return err
