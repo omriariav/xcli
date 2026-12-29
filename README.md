@@ -206,7 +206,7 @@ xcli posts get-posts-by-id --id 20 --post-fields created_at,public_metrics
 - **Pagination**: one page by default. `--all` follows `meta.next_token` for up to `--max-pages` pages (default 10); `--limit N` stops after N items and sizes `max_results`. The result is one merged payload: `data` concatenated, `includes` de-duplicated, `meta` with `result_count` and `pages`.
 - **Streaming** operations print one JSON line per event; `--max-events N` and `--duration SECONDS` stop them. They reconnect with backoff.
 - **Binary** responses need `--output FILE` (`-` for stdout).
-- `--output FILE` replaces a regular file only after a successful download, requires a writable directory and refuses symbolic links. Pipes and character devices receive the response directly.
+- `--output FILE` replaces a regular file only after a successful download. Give the real path in a writable directory. Pipes and character devices receive the response directly, even through symbolic links. Other symbolic links are refused. Use `--output -` for stdout, including when redirected to a file.
 - **Values outside the spec** (an enum value, a number outside its range, an undeclared `-p` name) produce a warning on stderr and are still sent, because the spec's enums are known to be incomplete (the API accepts `author_id` as a post field, which the spec does not list). `--strict` makes them usage errors.
 
 ```bash

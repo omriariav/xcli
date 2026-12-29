@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 
 	"github.com/omriariav/xcli/internal/printer"
 	"github.com/omriariav/xcli/internal/spec"
@@ -38,18 +39,21 @@ func (a *App) runOutput(ctx context.Context, op *spec.Operation, req *xapi.Reque
 	if err != nil && !os.IsNotExist(err) {
 		return xerr.Usagef("cannot write %s: %v", output, err)
 	}
-	if info != nil && info.Mode()&os.ModeSymlink != 0 {
-		// Standard streams and process substitution use descriptor aliases
-		// that may themselves be links. Never write through one to a file.
-		if output == "/dev/stdout" || output == "/dev/stderr" || dir == "/dev/fd/" {
-			if target, err := os.Stat(output); err == nil && outputStream(target) {
-				return a.writeStreamOutput(ctx, op, req, output, binary)
-			}
-		}
-		return xerr.Usagef("cannot write %s: target is a symbolic link, give the real path instead", output)
+	// Only the resolved type decides whether to stream. A broken or
+	// inaccessible link must never fall through to file replacement.
+	linked := info != nil && info.Mode()&os.ModeSymlink != 0
+	target := info
+	if linked {
+		target, _ = os.Stat(output)
 	}
-	if outputStream(info) {
+	if outputStream(target) {
 		return a.writeStreamOutput(ctx, op, req, output, binary)
+	}
+	if target != nil && target.Mode().IsRegular() && outputDescriptor.MatchString(output) {
+		return xerr.Usagef("cannot write %s: descriptor points to a regular file, give the file path or use --output - for stdout", output)
+	}
+	if linked {
+		return xerr.Usagef("cannot write %s: target is a symbolic link, give the real path instead", output)
 	}
 	if info != nil && !info.Mode().IsRegular() {
 		if binary && info.IsDir() {
@@ -114,6 +118,10 @@ func (a *App) runOutput(ctx context.Context, op *spec.Operation, req *xapi.Reque
 	committed = true
 	return printer.JSON(a.out(), out)
 }
+
+// A redirected descriptor can look like a regular file on macOS or a
+// symlink on Linux. Neither path can be replaced by renaming a sibling.
+var outputDescriptor = regexp.MustCompile(`^(/dev/std(out|err)|(/dev|/proc/(self|thread-self|[0-9]+))/fd/[0-9]+)$`)
 
 func outputStream(info os.FileInfo) bool {
 	return info != nil && info.Mode()&(os.ModeNamedPipe|os.ModeCharDevice) != 0
