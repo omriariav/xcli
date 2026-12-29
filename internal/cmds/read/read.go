@@ -24,7 +24,7 @@ func cachedLine(at time.Time) string {
 }
 
 func newRead(a *app.App) *cobra.Command {
-	var thread, noCache bool
+	var thread, replies, quotes, noCache bool
 	var limit int
 	c := &cobra.Command{
 		Use:   "read <post>",
@@ -35,7 +35,14 @@ the posts it replies to / quotes / reposts, and media with alt text.
 
 --thread also fetches the author's own posts in the same conversation
 (searchPostsRecent: conversation_id:<id> from:<author>), oldest first.
-Recent search covers only the last 7 days.
+--replies adds other people's replies in the conversation. If the post
+is itself a reply, only direct replies to it are shown. Both searches
+cover only the last 7 days. --quotes adds posts quoting this exact post.
+
+Combine the flags to see thread, replies and quotes in that order. Each
+list has its own --limit (default 20). X bills each returned post. A page
+requests at least 10 even when the remaining limit is smaller. With --json
+each requested list has its own key. Preview shows the initial lookup.
 
 Cache: a post already fetched is served from the local post cache
 ($XCLI_HOME/cache/posts) with no request, for 7 days (XCLI_CACHE_TTL, e.g.
@@ -49,10 +56,14 @@ line saying when it was fetched (its metrics are as of then); with --json
 it has "cached": true and "fetched_at". --no-cache skips the lookup, calls
 the API and refreshes the copy. XCLI_CACHE=off turns the cache off; an
 invalid XCLI_CACHE_TTL or XCLI_CACHE_MAX_ENTRIES warns once and the read
-runs without the cache. The --thread search is always live. See xcli
-cache stats.`,
-		Example: "  xcli read https://x.com/jack/status/20\n  xcli read 20 --thread --json\n  xcli read 20 --no-cache",
-		Args:    oneArg("a post URL or numeric id"),
+runs without the cache. Thread, reply and quote lists are always live.
+See xcli cache stats.`,
+		Example: `  xcli read https://x.com/jack/status/20
+  xcli read 20 --thread --json
+  xcli read 20 --replies --limit 10
+  xcli read 20 --replies --quotes --json
+  xcli read 20 --no-cache`,
+		Args: oneArg("a post URL or numeric id"),
 		RunE: func(c *cobra.Command, args []string) error {
 			id, err := app.ParsePostID(args[0])
 			if err != nil {
@@ -110,9 +121,32 @@ cache stats.`,
 					cacheList(pc, "thread", threadPayload)
 				}
 			}
+			var replyList, quoteList map[string]any
+			if replies {
+				replyList, err = fetchReplies(ctx, a, post, ix, id, limit)
+				if err != nil {
+					return err
+				}
+				cacheRelated(pc, "replies", replyList)
+			}
+			if quotes {
+				quoteList, err = fetchRelated(ctx, a, "getPostsQuotedPosts", app.CallInput{
+					Query: listQuery(), PathParams: map[string]string{"id": id},
+				}, limit)
+				if err != nil {
+					return err
+				}
+				cacheRelated(pc, "quotes", quoteList)
+			}
 			if a.Opts.JSON {
 				if threadPayload != nil {
 					payload["thread"] = threadPayload
+				}
+				if replies {
+					payload["replies"] = replyList
+				}
+				if quotes {
+					payload["quotes"] = quoteList
 				}
 				if hit != nil {
 					payload["cached"] = true
@@ -144,6 +178,12 @@ cache stats.`,
 				}
 				b.WriteString(threadNote + "\n")
 			}
+			if replies {
+				writeRelated(&b, "Replies", replyList)
+			}
+			if quotes {
+				writeRelated(&b, "Quotes", quoteList)
+			}
 			out := strings.TrimRight(b.String(), "\n") + "\n"
 			if hit != nil {
 				out += "\n" + cachedLine(hit.FetchedAt) + "\n"
@@ -154,7 +194,9 @@ cache stats.`,
 	}
 	f := c.Flags()
 	f.BoolVar(&thread, "thread", false, "also fetch the author's own posts in the same conversation (last 7 days)")
-	f.IntVar(&limit, "limit", defaultLimit, "with --thread: maximum thread posts to fetch (each billed; at least 10 are requested)")
+	f.BoolVar(&replies, "replies", false, "show other people's replies from the last 7 days (direct replies only for a reply)")
+	f.BoolVar(&quotes, "quotes", false, "show posts quoting this post")
+	f.IntVar(&limit, "limit", defaultLimit, "maximum posts per list (1 to 1000, each returned post is billed)")
 	f.BoolVar(&noCache, "no-cache", false, "skip the local post cache: call the API and refresh the cached copy")
 	return c
 }

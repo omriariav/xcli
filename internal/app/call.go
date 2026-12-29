@@ -26,6 +26,9 @@ type CallInput struct {
 	// the payload either way; set it when the caller shows the token
 	// itself (a curated markdown footer).
 	QuietNextToken bool
+	// ReportMore adds meta.more when results remain, including rows cut
+	// from a minimum-size final page that has no next_token.
+	ReportMore bool
 }
 
 // BuildPath fills op's path template. Every value is percent-encoded as one
@@ -236,7 +239,8 @@ func (a *App) Paginate(ctx context.Context, operationID string, in CallInput, li
 		}
 		q.Set(op.PageParam, next)
 	}
-	if limit > 0 && len(data) > limit {
+	truncated := limit > 0 && len(data) > limit
+	if truncated {
 		data = data[:limit]
 	}
 	out := map[string]any{}
@@ -260,6 +264,9 @@ func (a *App) Paginate(ctx context.Context, operationID string, in CallInput, li
 		out["errors"] = errs
 	}
 	meta := map[string]any{"result_count": len(data), "pages": pages}
+	if in.ReportMore && (truncated || next != "") {
+		meta["more"] = true
+	}
 	if next != "" {
 		meta["next_token"] = next
 		if !in.QuietNextToken {
