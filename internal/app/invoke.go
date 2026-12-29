@@ -157,7 +157,7 @@ func (a *App) Invoke(ctx context.Context, inv *Invocation) error {
 	case op.Streaming:
 		return a.runStream(ctx, op, req, inv)
 	case op.Binary:
-		return a.runBinary(ctx, op, req, inv.Output)
+		return a.runOutput(ctx, op, req, inv.Output, true)
 	case op.PageParam != "" && (inv.All || inv.Limit > 0):
 		maxPages := inv.MaxPages
 		if maxPages == 0 {
@@ -221,66 +221,6 @@ func (a *App) runStream(ctx context.Context, op *spec.Operation, req *xapi.Reque
 		return nil
 	}
 	return err
-}
-
-func (a *App) runBinary(ctx context.Context, op *spec.Operation, req *xapi.Request, output string) error {
-	if a.dryRun() {
-		_, err := a.Send(ctx, op, req)
-		return err
-	}
-	// Run the gate before touching the output file.
-	if a.Blocked(req.Method) {
-		_, err := a.Send(ctx, op, req)
-		return err
-	}
-	if output == "-" {
-		req.Sink = a.out()
-		_, err := a.Send(ctx, op, req)
-		return err
-	}
-	if a.Previewing() {
-		return PreviewRefusal("writes an --output file")
-	}
-	tmp := output + ".part"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return xerr.Usagef("cannot write %s: %v", output, err)
-	}
-	cw := &countWriter{w: f}
-	req.Sink = cw
-	resp, err := a.Send(ctx, op, req)
-	cerr := f.Close()
-	if err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if cerr != nil {
-		os.Remove(tmp)
-		return cerr
-	}
-	if err := os.Rename(tmp, output); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	out := map[string]any{"output": output, "bytes": cw.n}
-	if resp != nil {
-		out["status"] = resp.Status
-		if ct := resp.Header.Get("Content-Type"); ct != "" {
-			out["content_type"] = ct
-		}
-	}
-	return printer.JSON(a.out(), out)
-}
-
-type countWriter struct {
-	w io.Writer
-	n int64
-}
-
-func (c *countWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += int64(n)
-	return n, err
 }
 
 // ValidateParam checks raw values against a parameter's type, enum and
