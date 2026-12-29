@@ -143,26 +143,33 @@ xcli preview call createPosts --set text=hi
 { "permissions": { "allow": ["Bash(xcli preview:*)", "Bash(xcli read:*)", "Bash(xcli search:*)"] } }
 ```
 
-3. Register `xcli guard claude-code` as a PreToolUse hook, so that a write asks even where `xcli` is allowed broadly. The hook reads the Claude Code event on stdin and prints one JSON line with `permissionDecision: "ask"` and a reason, or nothing. It always exits 0, never touches the network, credentials, state or the spec, and takes a few milliseconds. In your own `.claude/settings.json` use the fail-open form (the same text is in `xcli guard claude-code --help`):
+3. Register `xcli guard claude-code` as a PreToolUse hook for an extra approval check. The `x` plugin for Claude Code included this hook through version 3.0.5. Starting with 3.0.6 (released 2026-12-28), add it yourself in `.claude/settings.json`.
+
+The hook reads the Claude Code event on stdin and prints one JSON line with `permissionDecision: "ask"` and a reason, or nothing. It always exits 0, never touches the network, credentials, state or the spec, and takes a few milliseconds. Use the fail-open form shown in `xcli guard claude-code --help`.
 
 ```json
 {"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command",
   "command":"command -v xcli >/dev/null 2>&1 || exit 0; out=$(xcli guard claude-code 2>/dev/null) || exit 0; printf '%s' \"$out\""}]}]}}
 ```
 
-It fails open because an `xcli` older than v0.1.2 exits 2 for the unknown `guard` command, and a hook that exits 2 blocks every Bash call. The `x` plugin for Claude Code ships this hook. `xcli guard` is hidden from `xcli --help`.
+It fails open because an `xcli` older than v0.1.2 exits 2 for the unknown `guard` command, and a hook that exits 2 blocks every Bash call. `xcli guard` is hidden from `xcli --help`.
 
 **What the guard asks about:**
 
-- an `xcli` command that sends with `--yes`, anywhere on the line, also after `--`;
-- `xcli` commands that change local things without `--yes`: `--output FILE` (not `-`), `auth setup`, `auth login`, `auth bearer`, `auth logout`, and `spec update`;
+- commands it identifies as writes with `--yes`. It scans even after `--`, but can miss writes in the cases below.
+- local operations the hook flags even without `--yes`, including `--output FILE` (except `-`), `auth setup`, `auth login`, `auth bearer`, `auth logout`, and `spec update`.
 - lines where a write cannot be ruled out: text run as code that is built at run time, or an `xcli` command word or flag that comes from an expansion.
 - interpreter code that can run a command and may name `xcli`: a one-liner (`python3 -c`, `node -e`, ...), or a here-document that is the interpreter's only input (`python3 - <<'PY'`). The body is read like a one-liner. It is silent when nothing in it can run a command. Otherwise it asks when `xcli` may be named, either in the body or anywhere else on the line. The arguments of `cd`, `pushd` and `git -C` do not count, and neither does `xcli` as a directory component followed by more path (`/code/xcli/internal/x.go`). `/code/xcli/xcli` and `./xcli` still count. In a body, loading code also counts as able to run a command (`import`, `require`, ...), except a Python import of only a short list of standard-library modules (`re`, `json`, `sys`, `pathlib`, ...). A backquote does not count in Python code, which has no backquote syntax. A body asks if it may not read as it looks: a Python coding declaration other than utf-8, or a non-ASCII character that could fold to an ASCII letter (dashes, arrows, Hebrew and emoji are fine). Code piped or redirected into an interpreter, a here-string, a here-document with `$` or a backquote in an unquoted body, or a here-document combined with another input always asks when the line mentions `xcli`.
 - a shell or interpreter found among any other command's arguments (`caffeinate -i sh -c '...'`, `docker exec c sh -c '...'`, `uv run python - <<'PY'`, `poetry run python3 -c '...'`; an interpreter there reads code from stdin only when the command has an input such as a pipe or a here-document, so `brew install python` is not code), an argument that is itself an `xcli` command line, glob or bracket command names that can match `xcli` (`./[x]cli`, `bin/xc*`), `parallel` templates, and git forms that run a program (`git -c alias.x='!...'`, `rebase --exec`, `bisect run`, `submodule foreach`).
 
 **What it stays silent about:** the read-only commands, whatever their arguments (`read`, `timeline`, `mentions`, `likes`, `search`, `user`, `whoami`, `bookmarks`, `balance`, `count`, `ops`, `describe`, `version`, `help`, `completion`, `guard`, `dm list`, `auth status`, `auth check`, `auth scopes`, `spec version`, `spec diff`, `cache stats`, `cache clear`; the list is `guard.ReadOnlyCommands`), `xcli preview`, and commands that only mention `xcli`, including runners whose inner command is static and harmless (`bash -c 'cd .../xcli && make test'`) and a fixed list of print, search, file and commit tools (`echo`, `grep`, `cat`, `git commit`, and others; see `guard.QuietCommands`) when `xcli` only appears in their text. Three caches are written silently by reads and are not asked about: the `bookmarks --new` baseline, the cached identity and handle lookups in `state.json`, and the [post cache](#cache). `cache clear` is on the silent list although it deletes files, because it only empties that post cache, which the next read rebuilds.
 
-**What the guard does not catch.** It reads the command line only, and a shell command line can build any command at run time. It misses:
+**What the guard does not catch.** The hook can stay silent even when a command includes `--yes`. These examples describe hook inputs only.
+
+- A flag before the command word can make the hook mistake its value for a read-only command. In `xcli --from-file read post --yes`, it treats the filename `read` as the command.
+- The hook can mistake `-h` or `--help` for a help request when either is a flag value (`xcli post --from-file -h --yes`) or follows `--` (`xcli post --yes -- --help`).
+
+The hook reads only the command line. It can also miss the following cases.
 
 - an alias, function or variable defined in an earlier tool call;
 - scripts, Makefile targets, npm scripts, git aliases in config, and cron jobs that run `xcli`;
