@@ -228,7 +228,7 @@ Read commands print markdown by default and the raw payload with `--json`. Since
 
 | Command | What it does |
 |---|---|
-| `read <post>` | A post (or article) as markdown; `--thread` adds the author's own posts in the conversation (last 7 days); served from the local [post cache](#cache) when possible, `--no-cache` to skip it |
+| `read <post>` | Read a post or article. Add `--thread` for the author's own posts, `--replies` for other people's replies and `--quotes` for posts quoting it. Use `--no-cache` to skip the [post cache](#cache). |
 | `search <query>` | Recent posts, or the full archive with `--archive`; `--since`, `--until`, `--sort` |
 | `timeline` | Your home timeline, or a user's posts with `--user` |
 | `mentions` | Posts that mention you |
@@ -258,6 +258,8 @@ Read commands print markdown by default and the raw payload with `--json`. Since
 
 ```bash
 xcli read https://x.com/jack/status/20
+xcli read 20 --replies --limit 10
+xcli read 20 --replies --quotes --json
 xcli search "from:jack -is:retweet" --limit 10
 xcli timeline --user @jack --exclude replies,retweets
 xcli bookmarks --new --peek
@@ -265,6 +267,14 @@ xcli balance
 xcli preview balance
 xcli dm send @jack "hello" --dry-run
 ```
+
+### Replies and quotes
+
+Combine `--thread`, `--replies` and `--quotes` to see those sections in that order after the post. For a conversation starter, `--replies` finds other people's replies throughout the conversation. For a reply, it shows only [direct replies](https://docs.x.com/x-api/posts/search/integrate/operators) to that post. Both searches cover the last 7 days. `--quotes` uses the quote endpoint for the exact post, without that search window.
+
+Each list has its own `--limit` (default 20). X bills each returned post. The API requires a page size of at least 10, even when you ask for fewer. Reply and quote lists fetch additional pages only until the limit is reached. Each entry shows the author's handle and follower count when available, likes, time and a link. The count comes from the same author record as the handle.
+
+With `--json`, look under `replies` and `quotes` for each list's `data`, `includes` and `meta`. When results remain, the list says so and JSON sets `meta.more` to `true`. Raise `--limit` to see more. `--dry-run` and `xcli preview` show the initial post lookup and send no requests.
 
 ### Publishing
 
@@ -321,12 +331,12 @@ X bills reads per resource from a prepaid credit balance. Prices vary by endpoin
 
 `xcli` keeps the posts it has fetched in a local post cache and serves a later `read` of the same post from it, with no request. A `read` was measured on 2026-12-20 at about $0.019, from balance differences (one measurement, not a price). X bills a post once per UTC day (see [Cost](#cost)), so on the day a post was fetched a cached read saves time, not money; from the next UTC day until the copy expires it saves the charge. A post listed by an owned read (`bookmarks`, `mentions`, `likes`, your own posts: $0.001 per resource per the docs) and later read from the cache avoids the standard read price.
 
-- **What is cached:** every post `read` fetches (the whole response), and every post printed by `bookmarks` (plain and `--new`; not `--folder`, which returns ids only), `timeline`, `mentions`, `likes`, `search` and the `read --thread` search. A listed post never replaces a fresh copy from `read`, which is richer.
-- **What a list copy can serve:** list commands request the same post and user fields as `read`, but not its expansions (each expanded object is billed). So a listed post is served to `read` only when it is plain: no reply, quote or repost, no media, and its author is present. Any other post is read from the API once, and that response is cached.
+- **What is cached:** every post `read` fetches (the whole response), and every post printed by `bookmarks` (plain and `--new`, excluding the ids-only `--folder`), `timeline`, `mentions`, `likes`, `search` and the thread, reply and quote lists on `read`. A listed post never replaces a fresh copy from `read`, which is richer.
+- **What a list copy can serve:** lists cache the same post and user fields as `read` with only the author expanded. The extra follower metrics in reply and quote lists stay out of the cache. A listed post can serve a later `read` if its author is present and it has no reply, quote, repost or media references. Other posts require a full lookup, which is then cached.
 - **Where:** `$XCLI_HOME/cache/posts/<post id>.json`, one file per post (directory 0700, files 0600), and counters in `$XCLI_HOME/cache/stats.json`.
 - **What counts as saved:** `cache stats` shows every read hit, and the saved reads among them: hits on a later UTC day than the post was last charged, at most one per post per day. Its `estimated_saved_usd` is saved reads x the measured $0.019, an estimate.
 - **How long:** 7 days from when the post was fetched (`XCLI_CACHE_TTL`: a Go duration such as `72h`, or days such as `3d`). At most 5,000 posts (`XCLI_CACHE_MAX_ENTRIES`); the least recently used go first. `XCLI_CACHE=off` turns the cache off completely. An invalid `XCLI_CACHE_TTL` or `XCLI_CACHE_MAX_ENTRIES` is never an error: it prints one warning, and the command runs without the cache, as with `XCLI_CACHE=off` (`cache stats` and `cache clear` warn and use the default instead, so they always work).
-- **What you see:** a cached copy ends with `_Cached copy fetched <time>; metrics are as of then. Pass --no-cache for a fresh read._`; with `--json` it has `"cached": true` and `"fetched_at"` (a response from the API has neither). `--verbose` notes it on stderr. `read --no-cache` skips the lookup, calls the API and refreshes the copy. The `--thread` search is always live.
+- **What you see:** a cached copy ends with `_Cached copy fetched <time>; metrics are as of then. Pass --no-cache for a fresh read._`. With `--json` it has `"cached": true` and `"fetched_at"` (a response from the API has neither). `--verbose` notes it on stderr. `read --no-cache` skips the lookup, calls the API and refreshes the copy. Thread, reply and quote lists are always live.
 - **Staleness:** metrics in a cached copy are as old as its `fetched_at`, and a post deleted or edited on X can still be served until its copy expires. `xcli delete` removes its own post's copy, and a `read` that finds a post gone removes it too. A copy whose `fetched_at` is more than 5 minutes in the future (a clock that was wrong) is not served.
 - **One cache per machine user, not per X account:** after you switch accounts, a copy fetched by the previous account (for example a post from a protected account it follows) can still be served until it expires. Run `xcli cache clear` after switching to remove cached posts and reset the counters. It leaves `state.json` intact, including the cached identity, handle lookups and bookmark history.
 - **Output change, with or without the cache:** since this version the `--json` output and the `--dry-run` request of `bookmarks`, `timeline`, `mentions`, `likes`, `search` and the `read --thread` search carry three more post fields (`conversation_id`, `attachments`, `article`) and the users' `verified`. Their markdown is unchanged.
@@ -369,7 +379,7 @@ Every operation is callable, but some need more than one call or infrastructure 
 - Media for posts is covered by `xcli upload` and `post --media`. Chat media upload is a chunked flow (`xcli chat chat-media-upload-initialize`, `-append`, `-finalize`) with no wrapper.
 - The character counter behind `count` and `post` is an approximation of X's. It does not normalise Unicode (NFC), so decomposed text (a letter plus a combining mark) counts higher than on X. Its emoji tables are written by hand: errors mostly count higher, but a joined emoji sequence newer than X's table can count lower. A scheme-less link under a very new top-level domain is counted literally rather than as 23. It is meant never to undercount, with the emoji case as the known exception.
 - `bookmarks --new` has no timestamps to go on: "new" means "not among the last 500 ids seen", kept in `$XCLI_HOME/state.json`. `bookmarks --folder` returns post ids only; `--new` works with `--folder`, and each folder keeps its own seen list (`bookmarks.seen.<folder id>`), separate from the main one.
-- `read --thread` and `search` (without `--archive`) use recent search, which covers only the last 7 days.
+- `read --thread`, `read --replies` and `search` (without `--archive`) use recent search, which covers only the last 7 days.
 - The spec's enums are incomplete, so validation of field lists is a warning, not a block.
 - Only X hosts receive credentials; `xcli` refuses an absolute URL to any other host.
 

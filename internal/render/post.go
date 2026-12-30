@@ -185,6 +185,8 @@ func Post(post map[string]any, ix *Index) string {
 type ListOptions struct {
 	// MaxText truncates each post's text to this many runes (0 = no limit).
 	MaxText int
+	// Followers shows the author's follower count when supplied.
+	Followers bool
 }
 
 // PostList renders posts compactly, one numbered entry each:
@@ -216,6 +218,12 @@ func PostList(posts []any, ix *Index, opt ListOptions) string {
 			head = "post " + id
 		}
 		parts := []string{head}
+		if opt.Followers {
+			user := ix.Users[Str(p, "author_id")]
+			if n, ok := Int(Obj(user, "public_metrics"), "followers_count"); ok {
+				parts = append(parts, Count(n)+" followers")
+			}
+		}
 		if t := Time(Str(p, "created_at")); t != "" {
 			parts = append(parts, t)
 		}

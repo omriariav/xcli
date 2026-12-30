@@ -164,6 +164,12 @@ func footer(payload map[string]any) string {
 			fmt.Fprintf(&b, "\n_More results: pass --pagination-token %s_\n", t)
 		}
 	}
+	b.WriteString(apiWarnings(payload))
+	return b.String()
+}
+
+func apiWarnings(payload map[string]any) string {
+	var b strings.Builder
 	for _, v := range render.List(payload, "errors") {
 		if e, ok := v.(map[string]any); ok {
 			msg := render.Str(e, "detail", "title", "message")
@@ -252,7 +258,7 @@ func runList(ctx context.Context, a *app.App, source, op string, in app.CallInpu
 // request. pc is nil when the cache is off, in a dry run or a preview.
 // Every list of full posts goes through here: timeline, mentions, likes,
 // search, bookmarks (not --folder, which returns ids only) and the
-// `read --thread` search.
+// optional thread, replies and quotes on `read`.
 func cacheList(pc *postcache.Cache, source string, payload map[string]any) {
 	if pc != nil {
 		pc.PutList(source, payload)
