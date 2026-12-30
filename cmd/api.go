@@ -3,11 +3,9 @@ package cmd
 import (
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 
 	"github.com/omriariav/xcli/internal/app"
-	"github.com/omriariav/xcli/internal/printer"
 	"github.com/omriariav/xcli/internal/xapi"
 	"github.com/omriariav/xcli/internal/xerr"
 	"github.com/spf13/cobra"
@@ -74,30 +72,12 @@ mutation guard applies: anything but GET needs --yes.`,
 			if err := a.ApplyBody(nil, body, req); err != nil {
 				return err
 			}
-			if output != "" && !a.Blocked(method) {
-				if output == "-" {
-					req.Sink = a.Out
-				} else {
-					if a.Previewing() {
-						return app.PreviewRefusal("writes an --output file")
-					}
-					f, err := os.OpenFile(output, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-					if err != nil {
-						return xerr.Usagef("cannot write %s: %v", output, err)
-					}
-					defer f.Close()
-					req.Sink = f
-				}
+			if output != "" {
+				return a.WriteAPIOutput(c.Context(), op, req, output)
 			}
 			resp, err := a.Send(c.Context(), op, req)
 			if err != nil {
 				return err
-			}
-			if req.Sink != nil {
-				if output == "-" {
-					return nil
-				}
-				return printer.JSON(a.Out, map[string]any{"output": output, "status": resp.Status})
 			}
 			return app.PrintResponse(a.Out, resp)
 		},
